@@ -221,7 +221,7 @@ priv fn remedy_of(b: Bench, set: str, rival: Rival, level: str) -> Remedy {
     if set == "small" {
         // What takes long there is the CRC-32.
         return Remedy {
-            is_of_blood: true, text: "the `crc32` of `std` takes 8 bytes in each cycle. With carry-less products of 256 bits, it would take 16.",
+            is_of_blood: true, text: "the `crc32` of `std` takes 8 bytes in each cycle. With carry-less products of 256 bits, it would take 16 ([blood#13994]($ISSUES/13994)).",
         }
     }
     let copy = "most of it is the copy: in vectors it takes 11 % less than `memcpy` on a fast core, but 4 % more on a slow one, and what else there is is not known."

@@ -33,7 +33,7 @@ The charts are of the [Silesia corpus](https://sun.aei.polsl.pl/~sdeor/index.php
 blood pkg add github:arch-fan/bzip --branch=main --name=bzip
 ```
 
-`package.lock` keeps the commit that it finds. Each version is a tag, once there are [releases](https://github.com/arch-fan/bzip/releases):
+`package.lock` keeps the commit that it finds. Each version is a tag, with its [release](https://github.com/arch-fan/bzip/releases):
 `github:arch-fan/bzip@vX.Y.Z` takes that one.
 
 There is no FFI in it, and it needs no capability. To use several threads, add `--caps=Scheduler`. It is also a [library for C](docs/c.md), with the
@@ -103,7 +103,7 @@ How much of the Silesia corpus is left, and at how many MB/s:
 
 | Where | Who is faster | What it would take |
 | --- | --- | --- |
-| Level 0, small files | libdeflate, 1.38× on a fast core and 1.05× on a slow core | **Blood**: the `crc32` of `std` takes 8 bytes in each cycle. With carry-less products of 256 bits, it would take 16. |
+| Level 0, small files | libdeflate, 1.38× on a fast core and 1.05× on a slow core | **Blood**: the `crc32` of `std` takes 8 bytes in each cycle. With carry-less products of 256 bits, it would take 16 ([blood#13994](https://github.com/anomalyco/blood/issues/13994)). |
 | Level 0, large files | zlib-ng, 1.14× on a slow core | **Here**: most of it is the copy: in vectors it takes 11 % less than `memcpy` on a fast core, but 4 % more on a slow one, and what else there is is not known. About a quarter is the CRC-32, which would go in the same pass with carry-less products of vectors ([blood#3444](https://github.com/anomalyco/blood/issues/3444)). |
 
 What it draws, with less than 2 % of difference, is in [every figure](docs/benchmarks.md#where-it-does-not-win).
@@ -115,7 +115,7 @@ The tables only have gzip. These were [measured apart](docs/measuring.md#what-is
 | Where | Who is faster | What it would take |
 | --- | --- | --- |
 | Level 0 in zlib, small files | libdeflate, 1.27× on a fast core and 1.03× on a slow core | **Blood**: an Adler-32 with `vpdpbusd`, which `u8x32.usdot` does not use on this processor ([blood#3819](https://github.com/anomalyco/blood/issues/3819)). |
-| To open small files that are only stored | libdeflate, 1.43× on a fast core and 1.06× on a slow core; ISA-L, 1.19× on a fast core | **Blood**: the same CRC-32, with carry-less products of 256 bits. |
+| To open small files that are only stored | libdeflate, 1.43× on a fast core and 1.06× on a slow core; ISA-L, 1.19× on a fast core | **Blood**: the same CRC-32, with carry-less products of 256 bits ([blood#13994](https://github.com/anomalyco/blood/issues/13994)). |
 | To open small files that are only stored | Blood's std, 1.04× on a fast core and on a slow core | **Here**: the CRC-32 is the same one, so it is something else that each file takes. It has not been measured what. |
 | Level 0 in deflate, small files | libdeflate, 1.14× on a fast core and on a slow core | **Here**: calls and checks take some 10 ns for each file, and those of libdeflate about 3.5. |
 | Level 0 in deflate, large files | libdeflate, 1.09×, and zlib, zlib-ng and zlib-rs, 1.05×, on a slow core | **Here**: the copy goes in vectors, which take 11 % less than `memcpy` on a fast core and some 4 % more on a slow one. In 24 more turns there, libdeflate was 1.04× faster, and with `memcpy` it was a draw with all of them. |
