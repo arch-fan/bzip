@@ -46,7 +46,9 @@ struct Care {
 /// The tokens that aren't written yet, and what is needed to write them.
 struct Blocks {
     care: Care
+    /// They grow as they are made, up to `room`.
     tokens: Vec<u32>
+    room: u64
     /// How many there are, and how many are before the last cut.
     made: u64
     kept: u64
@@ -61,8 +63,8 @@ struct Blocks {
     kept_bytes: u64
     /// How much of the input is before the data that these functions are given: what is not in it any more can't be written as it is.
     base: u64
-    /// How many times each half of a token has come up in all the input, and what that was at the last cut.
-    halves: Halves
+    /// How many times each half of a token has come up in all the input, once there is one, and what that was at the last cut.
+    halves: Vec<Halves>
     seen: [u32; 320]
     seen_bytes: u32
     pen: Pen
@@ -70,8 +72,8 @@ struct Blocks {
 
 fn Blocks.new() -> Blocks {
     Blocks {
-        care: Care { steps: 1, open: 2, fewest: 0, least: 0.0, is_exact: false }, tokens: [], made: 0, kept: 0, cuts: [], open: [0; 8],
-        opens: 1, first: 0, last: 0, kept_bytes: 0, base: 0, halves: Halves.new(), seen: [0; 320], seen_bytes: 0, pen: Pen.new(false),
+        care: Care { steps: 1, open: 2, fewest: 0, least: 0.0, is_exact: false }, tokens: [], room: 0, made: 0, kept: 0, cuts: [], open: [0; 8],
+        opens: 1, first: 0, last: 0, kept_bytes: 0, base: 0, halves: [], seen: [0; 320], seen_bytes: 0, pen: Pen.new(false),
     }
 }
 
@@ -80,12 +82,13 @@ fn Blocks.restart(mut b: Blocks, size: u64, care: Care) {
     b.care = care
     b.make_room(size)
     if b.cuts.is_empty() {
-        for _ in 0..CUTS { b.cuts.push(Cut.new()) }
+        b.cuts = Vec.with_capacity(CUTS)
+        b.add_cut()
     }
     b.kept = 0
     b.kept_bytes = 0
     b.base = 0
-    b.halves = Halves.new()
+    if b.halves.is_empty() { b.make_halves() } else { b.halves[0] = Halves.new() }
     b.seen = [0; 320]
     b.seen_bytes = 0
     b.cuts[0].place = 0
@@ -93,17 +96,27 @@ fn Blocks.restart(mut b: Blocks, size: u64, care: Care) {
     b.start_at(0)
 }
 
+/// Room for one more, that is not known yet. Apart, as in [[Plan.make_rows]].
+@inline(never)
+priv fn Blocks.add_cut(mut b: Blocks) { b.cuts.push(Cut.new()) }
+
+@inline(never)
+priv fn Blocks.make_halves(mut b: Blocks) { b.halves = Vec.filled(1, Halves.new()) }
+
 /// Makes room for the tokens of an input of about `size` bytes, and forgets those that there were.
 fn Blocks.make_room(mut b: Blocks, size: u64) {
     let room = std.num.min(size, MOST) + PART + 64
-    if b.tokens.len() < room { b.tokens = Vec.filled(room, 0) }
+    if b.room < room {
+        b.room = room
+        b.tokens = Vec.with_capacity(room)
+    }
     b.made = 0
     b.pen.writer = Writer.new()
 }
 
 /// Forgets all the cuts but `cut`, up to which all is written.
 priv fn Blocks.start_at(mut b: Blocks, cut: u64) {
-    for i in 0..CUTS { b.cuts[i].is_known = i == cut }
+    for i in 0..b.cuts.len() { b.cuts[i].is_known = i == cut }
     b.cuts[cut].cost = 0
     b.cuts[cut].after = [0; 320]
     b.first = cut
@@ -114,7 +127,7 @@ priv fn Blocks.start_at(mut b: Blocks, cut: u64) {
 
 /// Whether the tokens made after the last call to [[Blocks.keep]] can wait for others.
 @overflow(wrap)
-fn Blocks.can_wait(b: Blocks) -> bool { b.made - b.kept < b.care.fewest && b.made + PART + 64 <= b.tokens.len() }
+fn Blocks.can_wait(b: Blocks) -> bool { b.made - b.kept < b.care.fewest && b.made + PART + 64 <= b.room }
 
 /// Whether all of them have been taken by it.
 fn Blocks.has_all(b: Blocks) -> bool { b.made == b.kept }
@@ -129,13 +142,13 @@ fn Blocks.keep(mut b: Blocks, data: [u8], mut out: Vec<u8>) -> [u32; 320] {
     let all = b.seen
     for i in 0..steps {
         let end = start + size * (i + 1) / steps
-        b.halves.count(b.tokens[b.kept..end])
+        b.halves[0].count(b.tokens[b.kept..end])
         b.kept = end
         // Taking what there was before from it is less than starting again from 0 each time.
-        let bytes = b.halves.bytes()
+        let bytes = b.halves[0].bytes()
         b.kept_bytes += (bytes - b.seen_bytes).to_u64()
         b.seen_bytes = bytes
-        let counts = b.halves.symbols()
+        let counts = b.halves[0].symbols()
         let seen = counts
         subtract(mut counts, b.seen)
         b.seen = seen
@@ -144,16 +157,15 @@ fn Blocks.keep(mut b: Blocks, data: [u8], mut out: Vec<u8>) -> [u32; 320] {
     }
     // Those that are not written yet go to the start, for all of them to be always in the same memory, and near.
     let written = b.cuts[b.first].place
-    if written > 0 || b.made + PART + 64 > b.tokens.len() {
+    if written > 0 || b.made + PART + 64 > b.room {
         b.tokens.copy_within(0, written, b.made - written)
-        for i in 0..CUTS { b.cuts[i].place -= written }
+        for i in 0..b.cuts.len() { b.cuts[i].place -= written }
         b.made -= written
         b.kept = b.made
         // Still none, if the input is longer than what was said.
-        if b.made + PART + 64 > b.tokens.len() {
-            let tokens: Vec<u32> = Vec.filled(MOST + PART + 64, 0)
-            let _ = std.slice.copy_from(mut tokens[0..b.made], b.tokens[0..b.made])
-            b.tokens = move tokens
+        if b.made + PART + 64 > b.room {
+            b.room = MOST + PART + 64
+            b.tokens.reserve(b.room - b.tokens.len())
         }
     }
     let own = b.seen
@@ -186,7 +198,8 @@ priv fn Blocks.cut_here(mut b: Blocks, counts: [u32; 320]) {
     if opens == b.care.open { b.close_one(costs, cost) }
     b.forget()
     let new: u64 = 0
-    while new + 1 < CUTS && b.cuts[new].is_known { new += 1 }
+    while new < b.cuts.len() && b.cuts[new].is_known { new += 1 }
+    if new == b.cuts.len() { b.add_cut() }
     b.cuts[new].is_known = true
     b.cuts[new].place = b.kept
     b.cuts[new].to = b.kept_bytes
@@ -231,7 +244,7 @@ priv fn Blocks.forget(mut b: Blocks) {
             cut = b.cuts[cut].before
         }
     }
-    for i in 0..CUTS { b.cuts[i].is_known = is_needed[i] }
+    for i in 0..b.cuts.len() { b.cuts[i].is_known = is_needed[i] }
 }
 
 /// The first cut after what is written, in the way to `cut`.
@@ -246,7 +259,7 @@ priv fn Blocks.first_to(b: Blocks, cut: u64) -> u64 {
 priv fn Blocks.decide(mut b: Blocks, data: [u8], mut out: Vec<u8>) {
     loop {
         let known: u64 = 0
-        for i in 0..CUTS { known += if b.cuts[i].is_known { 1 } else { 0 } }
+        for i in 0..b.cuts.len() { known += if b.cuts[i].is_known { 1 } else { 0 } }
         let is_full = b.made - b.cuts[b.first].place > MOST || known >= CUTS - 1
         let next = b.first_to(b.last)
         if !is_full {
@@ -291,7 +304,8 @@ priv fn Blocks.write_up_to(mut b: Blocks, next: u64, data: [u8], is_last: bool, 
     b.forget()
 }
 
-/// Moves a cut to where the two blocks take the least, near where it is.
+/// Moves a cut to where the two blocks take the least, near where it is. Apart, as in [[Plan.make_rows]].
+@inline(never)
 @overflow(wrap)
 priv fn Blocks.adjust(mut b: Blocks, cut: u64) {
     let place = b.cuts[cut].place
@@ -299,7 +313,7 @@ priv fn Blocks.adjust(mut b: Blocks, cut: u64) {
     while b.cuts[next].before != cut { next = b.cuts[next].before }
     let start = std.num.max(b.cuts[b.first].place + STEP, place) - STEP + 1
     let end = place + STEP
-    for i in 0..CUTS {
+    for i in 0..b.cuts.len() {
         if b.cuts[i].is_known && b.cuts[i].before == cut && i != b.first { end = std.num.min(end, b.cuts[i].place - 1) }
     }
     end = std.num.min(end, b.kept - 1)
@@ -315,7 +329,7 @@ priv fn Blocks.adjust(mut b: Blocks, cut: u64) {
     b.cuts[cut].place = best
     if best > place { b.cuts[cut].to += halves.bytes().to_u64() } else { b.cuts[cut].to -= halves.bytes().to_u64() }
     subtract(mut b.cuts[cut].counts, moved)
-    for i in 0..CUTS {
+    for i in 0..b.cuts.len() {
         if b.cuts[i].is_known && b.cuts[i].before == cut && i != b.first { add(mut b.cuts[i].counts, moved) }
     }
     add(mut b.cuts[cut].after, moved)
@@ -365,7 +379,7 @@ priv fn Blocks.count_again(mut b: Blocks, first: u64) {
     loop {
         // One after another, since each one needs the one before.
         let next = CUTS
-        for i in 0..CUTS {
+        for i in 0..b.cuts.len() {
             if b.cuts[i].is_known && b.cuts[i].place > place && (next == CUTS || b.cuts[i].place < b.cuts[next].place) { next = i }
         }
         if next == CUTS { return }

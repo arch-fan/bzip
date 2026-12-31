@@ -7,10 +7,10 @@ namespace bzip.deflate
 /// How much of a part has a piece, and how many there are.
 priv const PIECE: u64 = 512
 priv const PIECES: u64 = PART / PIECE
-/// The room for the tokens of a piece, and for all. What is written after the last one can be of eight more.
-priv const PIECE_ROOM: u64 = 1024
-priv const ROOM: u64 = PIECES * PIECE_ROOM
-priv const WALKED: u64 = ROOM + 8
+/// The room for the tokens of a piece, and for all. A token has two bytes at least, one with another, but for the last ones of the piece, and
+/// what is written after them can be of eight more.
+priv const PIECE_ROOM: u64 = PIECE / 2 + 16
+priv const WALKED: u64 = PIECES * PIECE_ROOM + 8
 /// The bytes of the marks, with room to look at eight at a time.
 const MARKS: u64 = PART / 8 + 16
 
@@ -35,7 +35,7 @@ priv fn piece_for(size: u64) -> u64 { std.num.clamp((size + 31) / 32 * 8, 32, PI
 fn Walks.restart(mut w: Walks) {
     if w.marks.is_empty() {
         w.marks = Vec.filled(MARKS, 0)
-        w.walked = Vec.filled(WALKED, 0)
+        grow(mut w.walked, WALKED, ZEROS)
     }
 }
 
@@ -174,7 +174,7 @@ impl Going for Greedy {
             length = same_bytes(around, from, back.to_u64() + 1, 32).to_u32()
         }
         let made = spell_bytes(around, at, place - at, mut walked, w.made)
-        walked[made & (ROOM - 1)] = copy_token(length, back)
+        walked[made] = copy_token(length, back)
         w.made = made + 1
         w.at = place + length.to_u64()
     }
@@ -216,7 +216,7 @@ impl Going for Sparse {
         // There is nothing before the start of the input.
         if start < WINDOW { more = std.num.min(more, start + place - 1 - back.to_u64()) }
         let made = spell_bytes(around, at, place - more - at, mut walked, w.made)
-        walked[made & (ROOM - 1)] = copy_token(length + more.to_u32(), back)
+        walked[made] = copy_token(length + more.to_u32(), back)
         w.made = made + 1
         w.at = place + length.to_u64()
     }
@@ -236,13 +236,13 @@ fn spell_bytes(around: [u8], at: u64, n: u64, mut tokens: [u32], made: u64) -> u
     let i: u64 = 0
     loop {
         let two = words(std.simd.u8x32.swizzle(twice(std.simd.u8x16.load(around, BEFORE + (at + i & (PART - 1)))), pairs))
-        std.simd.u32x8.store_slice(two | mark, mut tokens, made + i / 2 & (ROOM - 1))
+        std.simd.u32x8.store_slice(two | mark, mut tokens, made + i / 2)
         i += 16
         if i >= n { break }
     }
     // The last one if they are odd. If not, what is written is after them.
     let odd = n & 1
-    tokens[made + n / 2 & (ROOM - 1)] = around[BEFORE + (at + n - odd & (PART - 1))].to_u32()
+    tokens[made + n / 2] = around[BEFORE + (at + n - odd & (PART - 1))].to_u32()
     made + n / 2 + odd
 }
 

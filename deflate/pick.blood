@@ -5,7 +5,7 @@
 namespace bzip.deflate
 
 /// How many places there are in what is known of a part: those that come after it have no copy.
-const NEARS: u64 = 32768
+const NEARS: u64 = PART * 2 + 32
 
 /// How many bits a byte takes, about.
 priv const FOR_A_BYTE: u16 = 6
@@ -287,7 +287,7 @@ priv fn Walk.take(mut w: Walk, around: [u8], start: u64, seen: Seen, pick: Pick,
         length = same_bytes(around, spot, WINDOW - near, 32)
     }
     let made = spell_bytes(around, at, place - at, mut walked, w.made)
-    walked[made & (ROOM - 1)] = copy_token(length.to_u32(), NEAREST - near.to_u32())
+    walked[made] = copy_token(length.to_u32(), NEAREST - near.to_u32())
     w.made = made + 1
     w.at = place + length
 }

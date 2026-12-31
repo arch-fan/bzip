@@ -42,12 +42,13 @@ struct Codes {
     short_lengths: [u8; 32]
     short_words: [u16; 32]
     shorts: u64
+    bench: Bench
 }
 
 fn Codes.new() -> Codes {
     Codes {
         near: Tree.new(), far: Tree.new(), lengths: [0; 320], words: [0; 320], said: [0; 516], said_extra: [0; 516], says: 0, nears: 0, fars: 0,
-        short: Tree.new(), short_lengths: [0; 32], short_words: [0; 32], shorts: 0,
+        short: Tree.new(), short_lengths: [0; 32], short_words: [0; 32], shorts: 0, bench: Bench.new(),
     }
 }
 
@@ -58,8 +59,8 @@ const LONGEST_WORD: u64 = 15
 /// those that aren't distances. Returns how many bits a block with them takes, its first three included.
 @overflow(wrap)
 fn Codes.fit(mut c: Codes, counts: [u32; 320], longest: u64) -> u64 {
-    c.near.fit(counts[0..286], longest, mut c.lengths[0..286])
-    c.far.fit(counts[FAR..FAR + 30], LONGEST_WORD, mut c.lengths[FAR..FAR + 30])
+    c.near.fit(mut c.bench, counts[0..286], longest, mut c.lengths[0..286])
+    c.far.fit(mut c.bench, counts[FAR..FAR + 30], LONGEST_WORD, mut c.lengths[FAR..FAR + 30])
     let bits: u64 = 0
     for i in 0..SYMBOLS { bits += (counts[i] * (c.lengths[i] + EXTRA[i]).to_u32()).to_u64() }
     bits + c.say()
@@ -77,8 +78,8 @@ fn Codes.fit_closely(mut c: Codes, counts: [u32; 320]) -> u64 {
     let evened = [0u32; 320]
     even_out(counts, 0, 286, times, mut evened)
     even_out(counts, FAR, FAR + 30, times, mut evened)
-    c.near.fit(evened[0..286], LONGEST_WORD, mut c.lengths[0..286])
-    c.far.fit(evened[FAR..FAR + 30], LONGEST_WORD, mut c.lengths[FAR..FAR + 30])
+    c.near.fit(mut c.bench, evened[0..286], LONGEST_WORD, mut c.lengths[0..286])
+    c.far.fit(mut c.bench, evened[FAR..FAR + 30], LONGEST_WORD, mut c.lengths[FAR..FAR + 30])
     let others: u64 = 0
     for i in 0..SYMBOLS { others += (counts[i] * (c.lengths[i] + EXTRA[i]).to_u32()).to_u64() }
     others += c.say()
@@ -201,7 +202,7 @@ priv fn Codes.say(mut c: Codes) -> u64 {
     // Some that take no bits, to be written by fours.
     std.bytes.store_u32_le_slice(mut c.said, c.says & 511, 0x1f1f_1f1f)
     std.bytes.store_u32_le_slice(mut c.said_extra, c.says & 511, 0)
-    c.short.fit(counts[0..19], SHORT, mut c.short_lengths[0..19])
+    c.short.fit(mut c.bench, counts[0..19], SHORT, mut c.short_lengths[0..19])
     let shorts: u64 = 19
     while shorts > 4 && c.short_lengths[ORDER[shorts - 1].to_u64()] == 0 { shorts -= 1 }
     let bits: u64 = 17 + shorts * 3

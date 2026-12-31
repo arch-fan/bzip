@@ -159,7 +159,7 @@ fn Packer.flush(mut p: Packer, mut out: Vec<u8>) {
 
 fn Packer.finish(mut p: Packer, mut out: Vec<u8>) {
     p.start(mut out)
-    if !p.raw.is_empty() { p.raw[0].finish(mut out) } else { p.end_piece(true, mut out) }
+    if !p.raw.is_empty() { p.raw[0].finish(true, mut out) } else { p.end_piece(true, mut out) }
     bzip.frame.write_trailer(p.desk.options.format, p.sum.value, p.size, mut out)
 }
 

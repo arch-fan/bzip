@@ -69,7 +69,7 @@ priv fn Pen.block_of_bytes(mut p: Pen, data: [u8], counts: [u32; 320], is_last: 
     let dst = out.view_of_mut()
     match words {
         .None => return
-        .Own => write_bytes(data, p.codes.lengths, p.codes.words, mut p.writer, mut dst)
+        .Own => write_bytes(data, p.codes[0].lengths, p.codes[0].words, mut p.writer, mut dst)
         .Known => write_bytes(data, KNOWN_LENGTHS, KNOWN_WORDS, mut p.writer, mut dst)
     }
     let at = p.writer.at

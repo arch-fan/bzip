@@ -66,8 +66,10 @@ fn Fast.restart(mut f: Fast, level: u8, size: u64) {
     f.effort = fast_effort_of(level)
     f.is_long = false
     f.was_long = false
-    // Emptying the table takes long for a small input, and with one in each two places a smaller one is enough.
-    f.bits = bits_for(if f.effort.way == .Sparse { size / 4 } else { size }, f.effort.bits)
+    // With one in each two places a smaller one is enough.
+    let places = if f.effort.way == .Sparse { size / 4 } else { size }
+    // An entry for four places loses less than 1 %, and in a program that has just started, a page of the table takes as long as 400 bytes.
+    f.bits = bits_for(places, std.num.min(f.effort.bits, place_bits(places).saturating_sub(2)))
     clear(mut f.table, f.bits)
     f.walks.restart()
     if f.effort.way == .Picked || f.effort.way == .PickedFew {

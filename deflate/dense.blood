@@ -162,6 +162,7 @@ fn Dense.restart(mut d: Dense, level: u8) {
     let front = std.num.min(d.room.len(), FRONT)
     std.slice.fill(mut d.room[0..front], 0)
     d.pen.writer = Writer.new()
+    if d.pen.codes.is_empty() { d.pen.make_codes() }
     d.is_ready = false
     d.dice = 0
 }
@@ -311,7 +312,7 @@ priv fn Dense.guess(mut d: Dense, end: u64) {
 priv fn Dense.start_with(mut d: Dense, counts: [u32; 320], end: u64) {
     d.blocks.clear()
     d.blocks.push(Block { from: 0, to: end, first: 0, last: 0, counts, prices: Costs.new() })
-    let _ = d.blocks[0].set_prices(counts, false, false, mut d.pen.codes)
+    let _ = d.blocks[0].set_prices(counts, false, false, mut d.pen.codes[0])
 }
 
 /// Starts again with the best blocks that were found, but with a third of the counts of each one changed for those of others.
@@ -330,7 +331,7 @@ priv fn Dense.shake(mut d: Dense) {
             d.dice = d.dice * 0x5851_f42d_4c95_7f2d + 0x1405_7b7e_f767_814f
             if (d.dice >> 32) % 3 == 0 { d.blocks[i].counts[k] = old[from + (d.dice >> 40) % many] }
         }
-        let _ = d.blocks[i].set_prices(all, false, false, mut d.pen.codes)
+        let _ = d.blocks[i].set_prices(all, false, false, mut d.pen.codes[0])
     }
 }
 
@@ -520,7 +521,7 @@ priv fn Dense.price(mut d: Dense, is_exact: bool) -> u64 {
     let all = [0u32; 320]
     for block in d.blocks { add(mut all, block.counts) }
     let bits: u64 = 0
-    for i in 0..d.blocks.len() { bits = bits.saturating_add(d.blocks[i].set_prices(all, is_exact, d.effort.is_close, mut d.pen.codes)) }
+    for i in 0..d.blocks.len() { bits = bits.saturating_add(d.blocks[i].set_prices(all, is_exact, d.effort.is_close, mut d.pen.codes[0])) }
     bits
 }
 

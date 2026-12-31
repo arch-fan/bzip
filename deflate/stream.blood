@@ -32,6 +32,10 @@ priv const WAITING: u64 = 131072
 /// How far the input goes in the room: with what comes in between two times that all is moved to the start.
 priv const FULL: u64 = BEFORE + WAITING + PART + AFTER + 65536
 
+/// Apart, as in [[Plan.make_rows]]: this would be in the frame of who asks for it.
+@inline(never)
+fn new_stream(options: bzip.EncodeOptions) -> Box<Stream> { Box.new(Stream.new(options)) }
+
 fn Stream.new(options: bzip.EncodeOptions) -> Stream {
     let s = Stream {
         deflater: Deflater.new(), options, engine: engine_of(options), size: 0, is_started: false, room: [], base: 0, end: 0, at: 0, done: 0,
@@ -129,8 +133,8 @@ fn Stream.flush(mut s: Stream, mut out: Vec<u8>) {
     s.done = next - s.at
 }
 
-/// Writes all that there is, and the end.
-fn Stream.finish(mut s: Stream, mut out: Vec<u8>) {
+/// Writes all that there is, and the end. If it `is_over`, nothing else will come after it.
+fn Stream.finish(mut s: Stream, is_over: bool, mut out: Vec<u8>) {
     if s.engine == .Raw {
         s.end_raw(true, mut out)
         return
@@ -143,6 +147,7 @@ fn Stream.finish(mut s: Stream, mut out: Vec<u8>) {
     if !s.is_started { s.size = s.end }
     s.rest(mut out)
     s.start([])
+    s.deflater.is_for_one = is_over
     s.deflater.finish(s.room.view_of()[std.num.min(BEFORE, s.room.len())..], true, mut out)
 }
 
@@ -163,7 +168,11 @@ priv fn Stream.step(s: Stream) -> u64 { if s.engine == .Bytes { MOST_RAW } else 
 /// Makes the tokens of the next `size` bytes, which has all that a part needs around.
 @overflow(wrap)
 priv fn Stream.part(mut s: Stream, size: u64, mut out: Vec<u8>) {
-    if !s.is_started { s.start(s.room.view_of()[BEFORE..BEFORE + std.num.min(s.end, 4096)].to_vec()) }
+    if !s.is_started {
+        // Only the planner learns from how the input starts.
+        let known = if s.engine == .Plan { std.num.min(s.end, 4096) } else { 0 }
+        s.start(s.room.view_of()[BEFORE..BEFORE + known].to_vec())
+    }
     let from = s.at - s.base
     if s.engine == .Bytes {
         let own = s.room.view_of()[BEFORE + from + s.done..BEFORE + from + size]
@@ -174,7 +183,7 @@ priv fn Stream.part(mut s: Stream, size: u64, mut out: Vec<u8>) {
     }
     let left = s.end - s.at
     s.done = s.deflater.part(s.room.view_of()[from..from + AROUND], s.at, size, left, s.done)
-    if s.engine == .Plan && left < PART + AFTER { s.deflater.plan.forget_end(s.room.view_of()[from..from + AROUND], s.at, size, left) }
+    if s.engine == .Plan && left < PART + AFTER { s.deflater.plan[0].forget_end(s.room.view_of()[from..from + AROUND], s.at, size, left) }
     s.at += size
     s.deflater.keep(s.room.view_of()[BEFORE..], s.base, mut out)
 }
@@ -188,7 +197,10 @@ priv fn Stream.start(mut s: Stream, start: [u8]) {
 
 /// Makes the room of `size` bytes at least.
 priv fn Stream.make_room(mut s: Stream, size: u64) {
-    if s.room.len() < size { s.room.resize_u8(std.num.min(std.num.max(size, 2 * s.room.len()), FULL + PART + AFTER), 0) }
+    if s.room.len() >= size { return }
+    // All that it will ever need, at once: what is not written to takes nothing.
+    if s.room.is_empty() { s.room = Vec.with_capacity_u8(BEFORE + std.num.min(s.size, FULL - BEFORE) + PART + AFTER) }
+    s.room.resize_u8(size, 0)
 }
 
 /// Moves what is still needed to the start of the room.

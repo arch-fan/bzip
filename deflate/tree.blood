@@ -4,14 +4,20 @@
 /// libdeflate: see LICENSE.libdeflate.
 namespace bzip.deflate
 
-/// What makes a code, and what is known of the last one that it made.
+/// A code: what is known of the last one that was made.
 struct Tree {
     /// The symbols that come up, in order: 9 bits of symbol under its count. And how many there are.
     there: [u32; 512]
     some: u64
     /// How many words there are of each length.
     many: [u32; 32]
-    /// The same symbols from the one that comes up the least on, and the length of each one.
+}
+
+fn Tree.new() -> Tree { Tree { there: [0; 512], some: 0, many: [0; 32] } }
+
+/// What it takes to make a code. All of them are made in the same one, for it to be always in the same memory.
+struct Bench {
+    /// The symbols that come up, from the one that comes up the least on, and the length of each one.
     sorted: [u32; 512]
     ranked: [u8; 544]
     /// The weight of each node, the node that it goes under and how many there are over it.
@@ -20,11 +26,7 @@ struct Tree {
     depths: [u8; 512]
 }
 
-fn Tree.new() -> Tree {
-    Tree {
-        there: [0; 512], some: 0, many: [0; 32], sorted: [0; 512], ranked: [0; 544], nodes: [0; 512], above: [0; 512], depths: [0; 512],
-    }
-}
+fn Bench.new() -> Bench { Bench { sorted: [0; 512], ranked: [0; 544], nodes: [0; 512], above: [0; 512], depths: [0; 512] } }
 
 /// More than any weight, and less than half of what fits.
 priv const HEAVIEST: u32 = 0x3fff_ffff
@@ -33,7 +35,7 @@ priv const HEAVIEST: u32 = 0x3fff_ffff
 /// less than 2^22 in all. There are always two at least, even if they don't come up: some decoders take nothing else.
 @inline(never)
 @overflow(wrap)
-fn Tree.fit(mut t: Tree, counts: [u32], limit: u64, mut lengths: [u8]) {
+fn Tree.fit(mut t: Tree, mut bench: Bench, counts: [u32], limit: u64, mut lengths: [u8]) {
     let size = std.num.min(std.num.min(counts.len(), lengths.len()), 288)
     let n: u64 = 0
     let most: u32 = 0
@@ -55,47 +57,47 @@ fn Tree.fit(mut t: Tree, counts: [u32], limit: u64, mut lengths: [u8]) {
         return
     }
     t.some = n
-    t.sort(n, most)
-    t.join(n)
-    t.count(n, limit)
+    bench.sort(mut t.there, n, most)
+    bench.join(n)
+    bench.count(n, limit, mut t.many)
     let at: u64 = 0
     let bits = limit
     while bits > 0 {
         let end = at + t.many[bits & 31].to_u64()
         // One more than needed takes less than knowing when there is none.
         loop {
-            std.simd.u8x32.store(std.simd.u8x32.splat(bits.to_u8()), mut t.ranked, at & 511)
+            std.simd.u8x32.store(std.simd.u8x32.splat(bits.to_u8()), mut bench.ranked, at & 511)
             at += 32
             if at >= end { break }
         }
         at = end
         bits -= 1
     }
-    for i in 0..n { lengths[(t.sorted[i & 511] & 511).to_u64()] = t.ranked[i & 511] }
+    for i in 0..n { lengths[(bench.sorted[i & 511] & 511).to_u64()] = bench.ranked[i & 511] }
 }
 
 /// Leaves in `sorted` the `n` symbols that there are, from the one that comes up the least on. `most` has the bits of all the counts.
 @overflow(wrap)
-priv fn Tree.sort(mut t: Tree, n: u64, most: u32) {
+priv fn Bench.sort(mut bench: Bench, mut there: [u32; 512], n: u64, most: u32) {
     if n <= 40 {
         // How many are before each one says where it goes.
-        std.simd.u32x8.store_slice(std.simd.u32x8.splat(0xffff_ffff), mut t.there, n & 255)
+        std.simd.u32x8.store_slice(std.simd.u32x8.splat(0xffff_ffff), mut there, n & 255)
         for i in 0..n {
-            let one = std.simd.u32x8.splat(t.there[i & 511])
+            let one = std.simd.u32x8.splat(there[i & 511])
             let before: u32 = 0
             let k: u64 = 0
             while k < n {
-                before += (std.simd.u32x8.load_slice(t.there, k & 255) < one).bitmask().popcount()
+                before += (std.simd.u32x8.load_slice(there, k & 255) < one).bitmask().popcount()
                 k += 8
             }
-            t.sorted[(before & 511).to_u64()] = t.there[i & 511]
+            bench.sorted[(before & 511).to_u64()] = there[i & 511]
         }
         return
     }
-    by_digit(t.there, n, 9, mut t.sorted)
+    by_digit(there, n, 9, mut bench.sorted)
     if most > 0xff {
-        by_digit(t.sorted, n, 17, mut t.nodes)
-        if most > 0xffff { by_digit(t.nodes, n, 25, mut t.sorted) } else { t.sorted = t.nodes }
+        by_digit(bench.sorted, n, 17, mut bench.nodes)
+        if most > 0xffff { by_digit(bench.nodes, n, 25, mut bench.sorted) } else { bench.sorted = bench.nodes }
     }
 }
 
@@ -122,69 +124,69 @@ priv fn by_digit(from: [u32; 512], n: u64, shift: u32, mut to: [u32; 512]) {
 /// Makes the nodes of the tree. There are two queues: of what is left in both, the two lightest ones go under a new node. The leaves
 /// are in order, and the nodes are made in order.
 @overflow(wrap)
-priv fn Tree.join(mut t: Tree, n: u64) {
-    t.sorted[n & 511] = 0xffff_ffff
-    t.sorted[(n + 1) & 511] = 0xffff_ffff
-    t.nodes[0] = HEAVIEST
-    t.nodes[1] = HEAVIEST
+priv fn Bench.join(mut bench: Bench, n: u64) {
+    bench.sorted[n & 511] = 0xffff_ffff
+    bench.sorted[(n + 1) & 511] = 0xffff_ffff
+    bench.nodes[0] = HEAVIEST
+    bench.nodes[1] = HEAVIEST
     let leaf: u64 = 0
     let node: u64 = 0
     for made in 0..n - 1 {
-        let a = t.sorted[leaf & 511] >> 9
-        let next_a = t.sorted[(leaf + 1) & 511] >> 9
-        let b = t.nodes[node & 511]
-        let next_b = t.nodes[(node + 1) & 511]
+        let a = bench.sorted[leaf & 511] >> 9
+        let next_a = bench.sorted[(leaf + 1) & 511] >> 9
+        let b = bench.nodes[node & 511]
+        let next_b = bench.nodes[(node + 1) & 511]
         // Which two they are is seen at once: choosing one and then the other waits twice.
         let leaves = if a <= next_b { 1u64 } else { 0u64 } + if next_a <= b { 1u64 } else { 0u64 }
-        t.above[node & 511] = made.to_u16()
-        t.above[(node + 1) & 511] = made.to_u16()
+        bench.above[node & 511] = made.to_u16()
+        bench.above[(node + 1) & 511] = made.to_u16()
         leaf += leaves
         node += 2 - leaves
-        t.nodes[made & 511] = std.num.min(std.num.min(a + next_a, a + b), b + next_b)
-        t.nodes[(made + 2) & 511] = HEAVIEST
+        bench.nodes[made & 511] = std.num.min(std.num.min(a + next_a, a + b), b + next_b)
+        bench.nodes[(made + 2) & 511] = HEAVIEST
     }
 }
 
 /// Counts how many leaves there are at each depth, from the root on: each node leaves two below it, and takes the place of one.
 @overflow(wrap)
-priv fn Tree.count(mut t: Tree, n: u64, limit: u64) {
+priv fn Bench.count(mut bench: Bench, n: u64, limit: u64, mut many: [u32; 32]) {
     let root = n - 2
-    t.depths[root & 511] = 0
+    bench.depths[root & 511] = 0
     let i = root
     while i > 0 {
         i -= 1
-        t.depths[i & 511] = t.depths[(t.above[i & 511] & 511).to_u64()] + 1
+        bench.depths[i & 511] = bench.depths[(bench.above[i & 511] & 511).to_u64()] + 1
     }
-    let deepest = t.depths[0].to_u64()
+    let deepest = bench.depths[0].to_u64()
     if deepest < limit {
         // Those that are not there.
-        std.simd.u8x32.store(std.simd.u8x32.splat(255), mut t.depths, n - 1)
+        std.simd.u8x32.store(std.simd.u8x32.splat(255), mut bench.depths, n - 1)
         let before: u32 = 1
         for depth in 1..deepest + 1 {
             let nodes: u32 = 0
             let k: u64 = 0
             while k < n {
-                nodes += (std.simd.u8x32.load(t.depths, k & 480) == std.simd.u8x32.splat(depth.to_u8())).bitmask().popcount()
+                nodes += (std.simd.u8x32.load(bench.depths, k & 480) == std.simd.u8x32.splat(depth.to_u8())).bitmask().popcount()
                 k += 32
             }
-            t.many[depth & 31] = 2 * before - nodes
+            many[depth & 31] = 2 * before - nodes
             before = nodes
         }
-        t.many[(deepest + 1) & 31] = 2 * before
+        many[(deepest + 1) & 31] = 2 * before
         return
     }
-    t.many[1] = 2
+    many[1] = 2
     i = root
     while i > 0 {
         i -= 1
-        let depth = t.depths[i & 511].to_u64()
+        let depth = bench.depths[i & 511].to_u64()
         // Too deep: another leaf, of the longest that aren't, goes down instead.
         if depth >= limit {
             depth = limit - 1
-            while depth > 1 && t.many[depth & 31] == 0 { depth -= 1 }
+            while depth > 1 && many[depth & 31] == 0 { depth -= 1 }
         }
-        t.many[depth & 31] -= 1
-        t.many[(depth + 1) & 31] += 2
+        many[depth & 31] -= 1
+        many[(depth + 1) & 31] += 2
     }
 }
 

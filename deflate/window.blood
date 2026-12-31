@@ -36,6 +36,7 @@ fn Window.load(mut w: Window, data: [u8], at: u64) -> u64 {
     let size = BEFORE + std.num.min((end + WHOLE - 1) / WHOLE * WHOLE, at + PART) + AFTER
     if at <= BEFORE {
         // Of the start, only what isn't there yet.
+        if w.room.is_empty() { w.room = Vec.with_capacity_u8(BEFORE + std.num.min(data.len(), BEFORE) + PART + AFTER) }
         if w.room.len() < BEFORE + at + PART + AFTER { w.room.resize_u8(BEFORE + at + PART + AFTER, 0) }
         if end > w.copied {
             let _ = std.slice.copy_from(mut w.room[BEFORE + w.copied..BEFORE + end], data[w.copied..end])

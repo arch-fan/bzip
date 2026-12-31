@@ -29,14 +29,25 @@ struct Deflater {
     window: Window
     engine: Engine
     fast: Fast
-    plan: Plan
     blocks: Blocks
-    /// None until a level needs it.
+    /// None of each until a level needs it.
+    plan: Vec<Plan>
     dense: Vec<Dense>
+    /// Whether nothing comes after this input. Then the memory of the search is given back once all the tokens are made, and what is left to do
+    /// uses it.
+    is_for_one: bool
 }
 
 fn Deflater.new() -> Deflater {
-    Deflater { window: Window.new(), engine: .Raw, fast: Fast.new(), plan: Plan.new(), blocks: Blocks.new(), dense: [] }
+    Deflater { window: Window.new(), engine: .Raw, fast: Fast.new(), blocks: Blocks.new(), plan: [], dense: [], is_for_one: false }
+}
+
+/// The same in its place. Apart, as in [[Plan.make_rows]].
+@inline(never)
+fn new_deflater(is_for_one: bool) -> Box<Deflater> {
+    let d = Deflater.new()
+    d.is_for_one = is_for_one
+    Box.new(move d)
 }
 
 /// Starts another input, of about `size` bytes, the first of which are those of `start`.
@@ -47,7 +58,12 @@ fn Deflater.restart(mut d: Deflater, options: bzip.EncodeOptions, size: u64, sta
         .Raw | .Bytes => d.blocks.pen.writer = Writer.new()
         .Fast | .Plan => {
             d.window.copied = 0
-            if d.engine == .Fast { d.fast.restart(level, size) } else { d.plan.restart(level, size, start) }
+            if d.engine == .Fast {
+                d.fast.restart(level, size)
+            } else {
+                if d.plan.is_empty() { d.make_plan() }
+                d.plan[0].restart(level, size, start)
+            }
             d.blocks.restart(size, care_of(level))
         }
         .Dense => {
@@ -59,7 +75,10 @@ fn Deflater.restart(mut d: Deflater, options: bzip.EncodeOptions, size: u64, sta
 
 /// Apart, as in [[Plan.make_rows]].
 @inline(never)
-priv fn Deflater.make_dense(mut d: Deflater) { d.dense.push(Dense.new()) }
+priv fn Deflater.make_dense(mut d: Deflater) { d.dense = [Dense.new()] }
+
+@inline(never)
+priv fn Deflater.make_plan(mut d: Deflater) { d.plan = Vec.filled(1, Plan.new()) }
 
 priv fn care_of(level: u8) -> Care {
     match level {
@@ -211,13 +230,20 @@ fn Deflater.keep(mut d: Deflater, data: [u8], base: u64, mut out: Vec<u8>) {
 
 priv fn Deflater.take(mut d: Deflater, data: [u8], mut out: Vec<u8>) {
     let counts = d.blocks.keep(data, mut out)
-    if d.engine == .Plan { d.plan.lately.learn(counts) }
+    if d.engine == .Plan { d.plan[0].lately.learn(counts) }
 }
 
 /// Writes all that there is up to a whole byte. If it `is_last`, that is the end.
 fn Deflater.finish(mut d: Deflater, data: [u8], is_last: bool, mut out: Vec<u8>) {
     if d.engine == .Fast || d.engine == .Plan {
-        if !d.blocks.has_all() { d.take(data, mut out) }
+        if is_last && d.is_for_one {
+            d.fast = Fast.new()
+            d.plan.clear()
+        }
+        if !d.blocks.has_all() {
+            // At the end there is nothing left to learn for.
+            if is_last { let _ = d.blocks.keep(data, mut out) } else { d.take(data, mut out) }
+        }
         d.blocks.finish(data, is_last, mut out)
     } else if is_last {
         d.blocks.pen.bytes([], true, mut out)
@@ -232,11 +258,13 @@ priv fn Deflater.end(mut d: Deflater, is_last: bool, mut out: Vec<u8>) {
 
 /// Makes the tokens of a part. Returns how many bytes of the next one they have.
 fn Deflater.part(mut d: Deflater, around: [u8], at: u64, size: u64, left: u64, done: u64) -> u64 {
+    // The fast levels have not many more than one for each two bytes.
+    grow(mut d.blocks.tokens, d.blocks.made + if d.engine == .Fast { size / 2 + 256 } else { PART + 64 }, ZEROS)
     let tokens = d.blocks.tokens.view_of_mut()
     let (past, made) = if d.engine == .Fast {
         d.fast.part(around, at, size, left, done, mut tokens, d.blocks.made)
     } else {
-        d.plan.part(around, at, size, left, done, mut tokens, d.blocks.made)
+        d.plan[0].part(around, at, size, left, done, mut tokens, d.blocks.made)
     }
     d.blocks.made = made
     past

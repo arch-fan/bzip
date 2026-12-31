@@ -268,7 +268,8 @@ fn Prices.new() -> Prices {
 fn Plan.restart(mut p: Plan, level: u8, size: u64, start: [u8]) {
     p.effort = effort_of(level, size)
     p.size = size
-    p.bits = bits_for(size, p.effort.bits)
+    // An entry for each place is enough if it has some of the hash, and two if not: with more, what is lost is under 0.1 %.
+    p.bits = bits_for(size, std.num.min(p.effort.bits, place_bits(size) + if p.effort.search == .Two { 0 } else { 1 }))
     p.short_bits = if p.effort.search == .All { SHORT_BITS } else { p.bits }
     p.threes_bits = 0
     if p.effort.search == .Two { clear(mut p.table, p.bits) } else { clear_last(mut p.lasts[0], p.short_bits) }
@@ -294,9 +295,12 @@ fn Plan.restart(mut p: Plan, level: u8, size: u64, start: [u8]) {
 /// MiB, and a function touches all the pages of its frame each time that it is called, whatever it does.
 @inline(never)
 priv fn Plan.make_rows(mut p: Plan) {
-    p.rows.push(Rows.new())
-    p.skips.push(Skip.new())
+    p.rows = Vec.filled(1, Rows.new())
 }
+
+/// The same for the parts that repeat themselves for long, once there is one.
+@inline(never)
+priv fn Plan.make_skip(mut p: Plan) { p.skips = Vec.filled(1, Skip.new()) }
 
 /// Appends to `tokens` those of a part, as [[Fast.part]].
 fn Plan.part(mut p: Plan, around: [u8], at: u64, size: u64, left: u64, done: u64, mut tokens: [u32], made: u64) -> (u64, u64) {
@@ -308,6 +312,7 @@ fn Plan.part(mut p: Plan, around: [u8], at: u64, size: u64, left: u64, done: u64
     }
     p.find(around, at, size)
     if p.is_long {
+        if p.skips.is_empty() { p.make_skip() }
         p.skips[0].set(p.lately)
         if has_short {
             p.skips[0].plan_all(around, at, size, p.shorts, p.longs, p.links, effort.long_depth)

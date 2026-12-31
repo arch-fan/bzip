@@ -593,12 +593,37 @@ fn bits_for(size: u64, most: u64) -> u64 {
     if size <= 1024 { 10 } else if size <= 2048 { 11 } else if size <= 4096 { 12 } else if size <= 16384 { FEW_BITS } else { most }
 }
 
+/// How many bits it takes to say a place of an input of `size` bytes.
+@overflow(wrap)
+fn place_bits(size: u64) -> u64 { 64 - (size - 1).leading_zeros() }
+
 /// Makes room in the table for 2^`bits` entries, and empties them.
 fn clear(mut table: Vec<u32>, bits: u64) {
-    if table.len() < 1 << bits { table = Vec.filled(1 << bits, 0) } else { std.slice.fill(mut table[0..1 << bits], 0) }
+    std.slice.fill(mut table[0..std.num.min(table.len(), 1 << bits)], 0)
+    grow(mut table, 1 << bits, ZEROS)
 }
 
 /// The same for one of [[find_last]].
 fn clear_last(mut table: Vec<u16>, bits: u64) {
-    if table.len() < 1 << bits { table = Vec.filled(1 << bits, 0) } else { std.slice.fill(mut table[0..1 << bits], 0) }
+    std.slice.fill(mut table[0..std.num.min(table.len(), 1 << bits)], 0)
+    grow(mut table, 1 << bits, SHORT_ZEROS)
+}
+
+/// Some zeros.
+const ZEROS: [u32; 512] = [0; 512]
+priv const SHORT_ZEROS: [u16; 1024] = [0; 1024]
+
+/// Makes `v` of `size` items at least, with `zeros` after those that it has.
+///
+/// They are written here. What `Vec.filled` gives can be memory that nobody has written to yet, and then what looks at it first and writes to
+/// it later makes the system stop twice for each page.
+@inline(never)
+@overflow(wrap)
+fn grow<T: std.Copy>(mut v: Vec<T>, size: u64, zeros: [T]) {
+    if v.len() >= size { return }
+    v.reserve(size - v.len())
+    while v.len() < size {
+        let at = v.len()
+        v.items.copy_from_slice(at, zeros, 0, std.num.min(size - at, zeros.len()))
+    }
 }

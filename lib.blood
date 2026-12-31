@@ -263,7 +263,7 @@ pub fn compress_with_options(input: [u8], options: EncodeOptions) -> Vec<u8> {
 
 /// Appends to `out` what [[compress_with_options]] returns, and returns how many bytes that is.
 pub fn compress_into(input: [u8], options: EncodeOptions, mut out: Vec<u8>) -> u64 {
-    let c = Compressor.new()
+    let c = new_compressor(true)
     c.compress_into(input, options, mut out)
 }
 
@@ -286,7 +286,9 @@ pub struct Compressor {
     priv rest: Vec<u8>
 }
 
-pub fn Compressor.new() -> Compressor { Compressor { deflater: Box.new(bzip.deflate.Deflater.new()), rest: [] } }
+pub fn Compressor.new() -> Compressor { new_compressor(false) }
+
+priv fn new_compressor(is_for_one: bool) -> Compressor { Compressor { deflater: bzip.deflate.new_deflater(is_for_one), rest: [] } }
 
 /// Appends to `out` what `input` compresses to, and returns how many bytes that is.
 pub fn Compressor.compress_into(mut c: Compressor, input: [u8], options: EncodeOptions, mut out: Vec<u8>) -> u64 {
@@ -341,7 +343,7 @@ pub struct Encoder {
 /// An encoder with `options`.
 pub fn Encoder.new(options: EncodeOptions) -> Encoder {
     Encoder {
-        options, stream: Box.new(bzip.deflate.Stream.new(options)), sum: bzip.frame.new_sum(options.format), size: 0,
+        options, stream: bzip.deflate.new_stream(options), sum: bzip.frame.new_sum(options.format), size: 0,
         has_header: false,
     }
 }
@@ -363,12 +365,12 @@ pub fn Encoder.flush(mut e: Encoder, mut out: Vec<u8>) {
 }
 
 /// Writes what is left and ends the stream. Nothing can come after that, so it takes the encoder.
-pub fn Encoder.finish(move e: Encoder, mut out: Vec<u8>) { e.end(mut out) }
+pub fn Encoder.finish(move e: Encoder, mut out: Vec<u8>) { e.end(true, mut out) }
 
 /// Writes what is left and ends the stream, as [[Encoder.finish]] does, and starts another one with the same options. It keeps the memory, so
 /// with small streams it takes much less than a new encoder for each one.
 pub fn Encoder.restart(mut e: Encoder, mut out: Vec<u8>) {
-    e.end(mut out)
+    e.end(false, mut out)
     let stream = e.stream.view_of_mut()
     stream[0].restart()
     e.sum = bzip.frame.new_sum(e.options.format)
@@ -376,10 +378,10 @@ pub fn Encoder.restart(mut e: Encoder, mut out: Vec<u8>) {
     e.has_header = false
 }
 
-priv fn Encoder.end(mut e: Encoder, mut out: Vec<u8>) {
+priv fn Encoder.end(mut e: Encoder, is_over: bool, mut out: Vec<u8>) {
     e.start(mut out)
     let stream = e.stream.view_of_mut()
-    stream[0].finish(mut out)
+    stream[0].finish(is_over, mut out)
     bzip.frame.write_trailer(e.options.format, e.sum.value, e.size, mut out)
 }
 

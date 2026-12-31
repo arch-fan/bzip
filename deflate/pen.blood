@@ -4,12 +4,21 @@ namespace bzip.deflate
 struct Pen {
     /// If more ways to say the codes are looked at.
     is_dense: bool
-    codes: Codes
-    spelling: Spelling
+    /// None until a block could have codes of its own.
+    codes: Vec<Codes>
+    /// None until one has them.
+    spelling: Vec<Spelling>
     writer: Writer
 }
 
-fn Pen.new(is_dense: bool) -> Pen { Pen { is_dense, codes: Codes.new(), spelling: Spelling.new(), writer: Writer.new() } }
+fn Pen.new(is_dense: bool) -> Pen { Pen { is_dense, codes: [], spelling: [], writer: Writer.new() } }
+
+/// Each one apart, as in [[Plan.make_rows]].
+@inline(never)
+fn Pen.make_codes(mut p: Pen) { p.codes = Vec.filled(1, Codes.new()) }
+
+@inline(never)
+priv fn Pen.make_spelling(mut p: Pen) { p.spelling = Vec.filled(1, Spelling.new()) }
 
 /// With which codes a block is written.
 @derive(Copy)
@@ -28,8 +37,9 @@ fn Pen.block(mut p: Pen, tokens: [u32], counts: [u32; 320], data: [u8], size: u6
     match words {
         .None => return
         .Own => {
-            p.spelling.fill(p.codes)
-            p.spelling.write(tokens, mut p.writer, mut dst)
+            if p.spelling.is_empty() { p.make_spelling() }
+            p.spelling[0].fill(p.codes[0])
+            p.spelling[0].write(tokens, mut p.writer, mut dst)
         }
         .Known => KNOWN.write(tokens, mut p.writer, mut dst)
     }
@@ -44,7 +54,8 @@ fn Pen.start(
 ) -> Words {
     let all = counts
     all[END] = 1
-    let own = if p.is_dense { p.codes.fit_closely(all) } else { p.codes.fit(all, longest) }
+    if p.codes.is_empty() { p.make_codes() }
+    let own = if p.is_dense { p.codes[0].fit_closely(all) } else { p.codes[0].fit(all, longest) }
     let known = known_bits(all)
     let as_is = if data.len() < size { u64.MAX } else { (size / MOST_RAW + 1) * 40 + size * 8 }
     let before = out.len()
@@ -58,7 +69,7 @@ fn Pen.start(
     let dst = out.view_of_mut()
     p.writer.at = before
     if own <= known {
-        p.codes.write_start(is_last, mut p.writer, mut dst)
+        p.codes[0].write_start(is_last, mut p.writer, mut dst)
         return .Own
     }
     p.writer.put(mut dst, if is_last { 3 } else { 2 }, 3)
