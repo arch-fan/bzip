@@ -39,6 +39,9 @@ blood pkg add github:arch-fan/bzip --branch=main --name=bzip
 There is no FFI in it, and it needs no capability. To use several threads, add `--caps=Scheduler`. It is also a [library for C](docs/c.md), with the
 functions of libdeflate.
 
+`blood check` alone looks at all of the library, and without that capability it refuses what is there for several threads, though a program that
+doesn't use it builds and runs. `blood check app`, with the namespace of yours, looks only at what is yours and what it uses.
+
 ## Use
 
 ```blood

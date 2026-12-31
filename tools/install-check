@@ -31,6 +31,7 @@ pub fn main() -> u8 {
 END
   "$root/tools/blood" pkg add "file://$root" --rev="$(git -C "$root" rev-parse HEAD)" --name=bzip "$@"
   # With a store that goes away too: Blood keeps the others for good, and refuses one inside the project.
+  "$root/tools/blood" --db "$tmp/store-$name" check app
   "$root/tools/blood" --db "$tmp/store-$name" run app.main
   echo "ok: installed and compressed, $name"
 }
