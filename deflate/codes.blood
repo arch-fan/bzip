@@ -1,0 +1,321 @@
+/// The Huffman codes of a block, and how the block says them.
+namespace bzip.deflate
+
+/// The literals, the end of the block and the lengths come first; the distances, from [[FAR]] on.
+const FAR: u64 = 288
+/// The end of a block.
+const END: u64 = 256
+/// How many symbols a block has.
+const SYMBOLS: u64 = 320
+
+/// The longest word of the code that says the other two.
+priv const SHORT: u64 = 7
+/// In which order its lengths are said.
+priv const ORDER: [u8; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+
+/// The extra bits of each symbol.
+const EXTRA: [u8; 320] = extras()
+
+priv fn extras() -> [u8; 320] {
+    let all = [0u8; 320]
+    for i in 0..29u64 { all[END + 1 + i] = bzip.inflate.LENGTH_EXTRA[i] }
+    for i in 0..30u64 { all[FAR + i] = bzip.inflate.FAR_EXTRA[i] }
+    all
+}
+
+/// The two codes of a block.
+struct Codes {
+    near: Tree
+    far: Tree
+    /// How many bits each symbol takes. 0, that it isn't there.
+    lengths: [u8; 320]
+    /// The bits of those that are there, as they are written: from the lowest one up.
+    words: [u16; 320]
+    /// How the block says those lengths: which symbols, and their extra bits.
+    said: [u8; 516]
+    said_extra: [u8; 516]
+    says: u64
+    nears: u64
+    fars: u64
+    /// The code for that.
+    short: Tree
+    short_lengths: [u8; 32]
+    short_words: [u16; 32]
+    shorts: u64
+}
+
+fn Codes.new() -> Codes {
+    Codes {
+        near: Tree.new(), far: Tree.new(), lengths: [0; 320], words: [0; 320], said: [0; 516], said_extra: [0; 516], says: 0, nears: 0, fars: 0,
+        short: Tree.new(), short_lengths: [0; 32], short_words: [0; 32], shorts: 0,
+    }
+}
+
+/// The longest word that a code can have.
+const LONGEST_WORD: u64 = 15
+
+/// The best codes for symbols that come up `counts` times each, the end of the block included, in words of `longest` bits at most for
+/// those that aren't distances. Returns how many bits a block with them takes, its first three included.
+@overflow(wrap)
+fn Codes.fit(mut c: Codes, counts: [u32; 320], longest: u64) -> u64 {
+    c.near.fit(counts[0..286], longest, mut c.lengths[0..286])
+    c.far.fit(counts[FAR..FAR + 30], LONGEST_WORD, mut c.lengths[FAR..FAR + 30])
+    let bits: u64 = 0
+    for i in 0..SYMBOLS { bits += (counts[i] * (c.lengths[i] + EXTRA[i]).to_u32()).to_u64() }
+    bits + c.say()
+}
+
+/// The same with the lengths of the symbols that take the least together with what it takes to say them: if some that are one after another have
+/// the same length, they are said at once. So these come up, for the code, as much as one with another.
+@overflow(wrap)
+fn Codes.fit_closely(mut c: Codes, counts: [u32; 320]) -> u64 {
+    let bits = c.fit(counts, LONGEST_WORD)
+    let all: u32 = 0
+    for i in 0..FAR { all += counts[i] }
+    // For the means to be more exact, if there is room.
+    let times: u32 = if all < 1 << 17 { 16 } else { 1 }
+    let evened = [0u32; 320]
+    even_out(counts, 0, 286, times, mut evened)
+    even_out(counts, FAR, FAR + 30, times, mut evened)
+    c.near.fit(evened[0..286], LONGEST_WORD, mut c.lengths[0..286])
+    c.far.fit(evened[FAR..FAR + 30], LONGEST_WORD, mut c.lengths[FAR..FAR + 30])
+    let others: u64 = 0
+    for i in 0..SYMBOLS { others += (counts[i] * (c.lengths[i] + EXTRA[i]).to_u32()).to_u64() }
+    others += c.say()
+    if others <= bits { others } else { c.fit(counts, LONGEST_WORD) }
+}
+
+/// What it takes to say so many lengths that are the same, up to 16: each one takes about four bits, and saying up to six times more the last
+/// one, four and a half.
+priv const SAID_TOGETHER: [f32; 16] = [
+    4.0, 8.0, 12.0, 8.5, 8.5, 8.5, 8.5, 13.0, 13.0, 13.0, 13.0, 13.0, 13.0, 17.5, 17.5, 17.5,
+]
+/// The logarithms of those numbers.
+priv const LOGS_OF_MANY: [f32; 16] = [
+    0.0, 1.0, 1.584_962_5, 2.0, 2.321_928, 2.584_962_5, 2.807_355, 3.0, 3.169_925, 3.321_928, 3.459_431_6, 3.584_962_5, 3.700_439_7,
+    3.807_355, 3.906_890_6, 4.0,
+]
+/// More than anything that a way takes.
+priv const TOO_FAR: f32 = 1.0e30
+
+/// Cuts the symbols from `from` to `to` in runs, each one with the mean of its counts, `times` as much, in the way that takes the least: what is
+/// lost with each mean, and what it takes to say the lengths.
+@inline(never)
+@overflow(wrap)
+priv fn even_out(counts: [u32; 320], from: u64, to: u64, times: u32, mut evened: [u32; 320]) {
+    let end = to
+    while end > from && counts[end - 1] == 0 { end -= 1 }
+    // How many there are up to each one, and those times their logarithms, in 16ths.
+    let sums = [0u32; 352]
+    let logs = [0u32; 352]
+    let sixteen = std.simd.f32x8.splat(16.0)
+    let i = from
+    while i < end {
+        let some = std.simd.f32x8.to_array(times_log(std.simd.u32x8.load_slice(counts, i & 511), std.simd.f32x8.splat(0.0)) * sixteen)
+        for k in 0..8u64 {
+            sums[i + k + 1] = sums[i + k] + counts[i + k & 511]
+            logs[i + k + 1] = logs[i + k] + some[k].to_i32().to_u32()
+        }
+        i += 8
+    }
+    // The least that it takes up to each one, and where the last run starts.
+    let least = [TOO_FAR; 352]
+    let starts = [0u32; 352]
+    least[from] = 0.0
+    let part = std.simd.f32x8.splat(0.0625)
+    let first_said = std.simd.f32x8.load_slice(SAID_TOGETHER, 0)
+    let last_said = std.simd.f32x8.load_slice(SAID_TOGETHER, 8)
+    for i in from..end {
+        let before = least[i]
+        if before == TOO_FAR { continue }
+        if counts[i] == 0 {
+            // None up to the next one that comes up.
+            let next = i + 1
+            while counts[next] == 0 { next += 1 }
+            let many = next - i
+            let cost = before + if many < 3 { many.to_i32().to_f32() * 4.0 } else if many < 11 { 5.5 } else if many <= 138 { 9.5 } else { 19.0 }
+            if cost < least[next] {
+                least[next] = cost
+                starts[next] = i.to_u32()
+            }
+            continue
+        }
+        let base = std.simd.f32x8.splat(before)
+        for (k, said) in [(0u64, first_said), (8u64, last_said)] {
+            let sum = std.simd.u32x8.load_slice(sums, i + 1 + k) - std.simd.u32x8.splat(sums[i])
+            let own = as_floats(std.simd.u32x8.load_slice(logs, i + 1 + k) - std.simd.u32x8.splat(logs[i])) * part
+            let lost = std.simd.f32x8.fma(as_floats(sum), std.simd.f32x8.load_slice(LOGS_OF_MANY, k), own) - times_log(sum, std.simd.f32x8.splat(0.0))
+            let cost = base + said + lost
+            let old = std.simd.f32x8.load_slice(least, i + 1 + k)
+            let is_less = cost < old
+            std.simd.f32x8.store_slice(std.simd.f32x8.select(is_less, cost, old), mut least, i + 1 + k)
+            let start = std.simd.u32x8.load_slice(starts, i + 1 + k)
+            std.simd.u32x8.store_slice(std.simd.u32x8.select(is_less, std.simd.u32x8.splat(i.to_u32()), start), mut starts, i + 1 + k)
+        }
+    }
+    let i = end
+    while i > from {
+        let start = starts[i].to_u64()
+        let sum = sums[i] - sums[start]
+        let many = (i - start).to_u32()
+        let mean = if sum == 0 { 0 } else { std.num.max((sum * times + many / 2) / many, 1) }
+        for k in start..i { evened[k] = mean }
+        i = start
+    }
+}
+
+@inline(always)
+priv fn as_floats(x: simd<u32, 8>) -> simd<f32, 8> {
+    let xs = std.simd.u32x8.to_array(x)
+    let all = [0.0f32; 8]
+    for i in 0..8u64 { all[i] = xs[i].to_i32().to_f32() }
+    std.simd.f32x8.from_array(all)
+}
+
+/// Decides how to say the lengths. Returns how many bits that takes, with the first three of the block.
+@inline(never)
+@overflow(wrap)
+priv fn Codes.say(mut c: Codes) -> u64 {
+    let nears = std.num.max((c.near.there[(c.near.some - 1) & 511] & 511).to_u64() + 1, 257)
+    let fars = (c.far.there[(c.far.some - 1) & 511] & 511).to_u64() + 1
+    // One after another, with what is not a length before the first one and after the last one.
+    let all = [255u8; 416]
+    let _ = std.slice.copy_from(mut all[1..1 + nears], c.lengths[0..nears])
+    let _ = std.slice.copy_from(mut all[1 + nears..1 + nears + fars], c.lengths[FAR..FAR + fars])
+    let counts = [0u32; 32]
+    c.says = 0
+    let from: u64 = 0
+    for i in 0..5u64 {
+        // Where one is not as the one before, the ones that are the same end.
+        let first = (std.simd.u8x32.load(all, i * 64) != std.simd.u8x32.load(all, i * 64 + 1)).bitmask()
+        let second = (std.simd.u8x32.load(all, i * 64 + 32) != std.simd.u8x32.load(all, i * 64 + 33)).bitmask()
+        let ends = first.to_u64() | second.to_u64() << 32
+        if i == 0 { ends &= ends - 1 }
+        while ends != 0 {
+            let end = i * 64 + ends.trailing_zeros()
+            c.say_some(all[(from + 1) & 511], end - from, mut counts)
+            from = end
+            ends &= ends - 1
+        }
+    }
+    // Some that take no bits, to be written by fours.
+    std.bytes.store_u32_le_slice(mut c.said, c.says & 511, 0x1f1f_1f1f)
+    std.bytes.store_u32_le_slice(mut c.said_extra, c.says & 511, 0)
+    c.short.fit(counts[0..19], SHORT, mut c.short_lengths[0..19])
+    let shorts: u64 = 19
+    while shorts > 4 && c.short_lengths[ORDER[shorts - 1].to_u64()] == 0 { shorts -= 1 }
+    let bits: u64 = 17 + shorts * 3
+    for i in 0..19u64 { bits += (counts[i] * (c.short_lengths[i] + SHORT_EXTRA[i]).to_u32()).to_u64() }
+    c.nears = nears
+    c.fars = fars
+    c.shorts = shorts
+    bits
+}
+
+/// Says a length that `same` symbols have, one after another.
+@inline(always)
+@overflow(wrap)
+priv fn Codes.say_some(mut c: Codes, length: u8, same: u64, mut counts: [u32; 32]) {
+    let left = same
+    if left > 3 || length == 0 && left == 3 {
+        if length != 0 {
+            c.say_one(length, 0, mut counts)
+            left -= 1
+        }
+        while left >= 3 {
+            let (symbol, taken) = if length == 0 {
+                if left < 11 { (17u8, left) } else { (18u8, std.num.min(left, 138)) }
+            } else {
+                // Of 7 or 8, not so many that the rest is too short.
+                (16u8, if left == 7 || left == 8 { left - 3 } else { std.num.min(left, 6) })
+            }
+            c.say_one(symbol, (taken - if symbol == 18 { 11 } else { 3 }).to_u8(), mut counts)
+            left -= taken
+        }
+    }
+    // Up to three that are the same: all of them at once.
+    let at = c.says & 511
+    std.bytes.store_u32_le_slice(mut c.said, at, length.to_u32() * 0x0101_0101)
+    std.bytes.store_u32_le_slice(mut c.said_extra, at, 0)
+    counts[(length & 31).to_u64()] += left.to_u32()
+    c.says += left
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn Codes.say_one(mut c: Codes, symbol: u8, extra: u8, mut counts: [u32; 32]) {
+    c.said[c.says & 511] = symbol
+    c.said_extra[c.says & 511] = extra
+    c.says += 1
+    counts[(symbol & 31).to_u64()] += 1
+}
+
+priv const SHORT_EXTRA: [u8; 32] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 3, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+
+/// Writes the start of a block with these codes, and makes their words.
+@inline(never)
+@overflow(wrap)
+fn Codes.write_start(mut c: Codes, is_last: bool, mut w: Writer, mut dst: [u8]) {
+    c.near.spell(c.lengths[0..288], mut c.words[0..288])
+    c.far.spell(c.lengths[FAR..SYMBOLS], mut c.words[FAR..SYMBOLS])
+    c.short.spell(c.short_lengths, mut c.short_words)
+    let first = if is_last { 5u64 } else { 4u64 }
+    w.put(mut dst, first | (c.nears - 257) << 3 | (c.fars - 1) << 8 | (c.shorts - 4) << 13, 17)
+    let lengths: u64 = 0
+    for i in 0..19u64 { lengths |= c.short_lengths[ORDER[i].to_u64()].to_u64() << i * 3 }
+    let many = std.num.min(c.shorts, 10) * 3
+    w.put(mut dst, lengths & 0x3fff_ffff, many)
+    w.put(mut dst, lengths >> 30, c.shorts * 3 - many)
+    let i: u64 = 0
+    while i < c.says {
+        let bits: u64 = 0
+        let count: u64 = 0
+        for k in 0..4u64 {
+            let at = i + k & 511
+            let symbol = (c.said[at] & 31).to_u64()
+            let short = c.short_lengths[symbol].to_u64()
+            bits |= (c.short_words[symbol].to_u64() | c.said_extra[at].to_u64() << short) << count
+            count += short + SHORT_EXTRA[symbol].to_u64()
+        }
+        w.put(mut dst, bits, count)
+        i += 4
+    }
+}
+
+/// How many bits each symbol takes in the codes that a decoder knows without being told, and its bits.
+const KNOWN_LENGTHS: [u8; 320] = known_lengths()
+const KNOWN_WORDS: [u16; 320] = known_words()
+
+priv fn known_lengths() -> [u8; 320] {
+    let all = [5u8; 320]
+    for i in 0..288u64 { all[i] = if i < 144 { 8 } else if i < 256 { 9 } else if i < 280 { 7 } else { 8 } }
+    all
+}
+
+priv fn known_words() -> [u16; 320] {
+    let all = [0u16; 320]
+    for i in 0..SYMBOLS {
+        let word = if i < 144 { i + 48 } else if i < 256 { i + 256 } else if i < 280 { i - 256 } else if i < FAR { i - 88 } else { i - FAR }
+        all[i] = turned(word.to_u32(), KNOWN_LENGTHS[i].to_u32())
+    }
+    all
+}
+
+/// The same as they are looked up.
+const KNOWN: Spelling = known()
+
+priv fn known() -> Spelling {
+    let s = Spelling.new()
+    for i in 0..286u64 { s.set_near(i, KNOWN_LENGTHS[i], KNOWN_WORDS[i]) }
+    for i in 0..30u64 { s.set_far(i, KNOWN_LENGTHS[FAR + i], KNOWN_WORDS[FAR + i]) }
+    s.end_bits = 7
+    s
+}
+
+/// How many bits a block with the known codes takes.
+@overflow(wrap)
+fn known_bits(counts: [u32; 320]) -> u64 {
+    let bits: u64 = 3
+    for i in 0..SYMBOLS { bits += (counts[i] * (KNOWN_LENGTHS[i] + EXTRA[i]).to_u32()).to_u64() }
+    bits
+}

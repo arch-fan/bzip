@@ -1,0 +1,259 @@
+/// A stream that comes in pieces.
+namespace bzip.inflate
+
+/// Where it is.
+@derive(Copy, Eq)
+priv enum Part { Header, Body, Trailer, End }
+
+struct Stream {
+    format: bzip.Format
+    /// How many bytes can still come out.
+    left: u64
+    part: Part
+    inflater: Inflater
+    /// What is known of a header that is not whole.
+    names: bzip.frame.Names
+    /// The bytes that were not enough for the next step, and the first bit of them that is needed.
+    held: Vec<u8>
+    bit: u64
+    /// The window, and what comes out next to it.
+    room: Vec<u8>
+    pos: u64
+    sum: Sum
+    /// Whether it stopped because enough had come out, and not for want of input.
+    is_full: bool
+    /// How many bytes have come out of the file, and whether there was one before.
+    size: u64
+    has_files: bool
+    /// Why it doesn't go on.
+    error: Option<bzip.Error>
+}
+
+/// How far back a copy can go.
+priv const WINDOW: u64 = 32768
+
+/// How many bytes come out at a time, at most.
+priv const STEP_OUT: u64 = 65536
+
+/// How many bytes of a piece go next to those that were held, for the rest to be read where it is.
+priv const JOINED: u64 = 1024
+
+/// The longest header that a gzip file can have here.
+priv const LONGEST_HEADER: u64 = 1 << 20
+
+fn Stream.new(format: bzip.Format, max_out: u64) -> Stream {
+    Stream {
+        format, left: max_out, part: .Header, inflater: Inflater.new(), names: bzip.frame.Names {}, held: [], bit: 0, room: [], pos: 0,
+        sum: bzip.frame.new_sum(format), is_full: false, size: 0, has_files: false, error: .None,
+    }
+}
+
+/// Starts another one of `max_out` bytes at most, with the memory of the one before, however it ended.
+fn Stream.restart(mut s: Stream, max_out: u64) {
+    s.left = max_out
+    s.part = .Header
+    s.names = bzip.frame.Names {}
+    s.held.clear()
+    s.bit = 0
+    s.is_full = false
+    s.has_files = false
+    s.error = .None
+}
+
+/// Takes `chunk`, and appends to `out` what comes out. Returns how many of its bytes are of the stream.
+fn Stream.push(mut s: Stream, chunk: [u8], mut out: Vec<u8>) -> u64 fails { bzip.Error } { s.push_some(chunk, mut out, std.u64.MAX)? }
+
+/// The same, but it stops soon after there are `most` bytes in `out`: [[Stream.is_full]] says so. What it has not taken has to be given again,
+/// even if that is nothing.
+fn Stream.push_some(mut s: Stream, chunk: [u8], mut out: Vec<u8>, most: u64) -> u64 fails { bzip.Error } {
+    if s.error is .Some(error) { fail error }
+    s.take(chunk, mut out, most) catch {
+        error => {
+            s.error = .Some(error)
+            fail error
+        }
+    }
+}
+
+/// Whether it is whole.
+fn Stream.finish(s: Stream) fails { bzip.Error } {
+    if s.error is .Some(error) { fail error }
+    // After a file there can be nothing, or another one.
+    if s.part == .End || s.part == .Header && s.has_files && s.held.is_empty() { return }
+    fail bzip.Error.Truncated
+}
+
+@overflow(wrap)
+priv fn Stream.take(mut s: Stream, chunk: [u8], mut out: Vec<u8>, most: u64) -> u64 fails { bzip.Error } {
+    let at: u64 = 0
+    // First, with some of these, the bytes that were held.
+    while !s.held.is_empty() {
+        if at == chunk.len() && !s.is_full { return at }
+        let held = std.mem.replace(mut s.held, [])
+        let before = held.len()
+        let more = std.num.min(chunk.len() - at, JOINED)
+        held.push_bytes(chunk[at..at + more])
+        let used = s.go(held, mut out, most)?
+        if used >= before {
+            at += used - before
+            if s.is_full { return at }
+            break
+        }
+        s.held = held.view_of()[used..].to_vec()
+        at += more
+        if s.is_full { return at }
+    }
+    let used = s.go(chunk[at..], mut out, most)?
+    at += used
+    if s.part == .End || s.is_full { return at }
+    s.held.push_bytes(chunk[at..])
+    chunk.len()
+}
+
+/// Decodes what there is in `input`, whose first `bit` bits are not needed any more. Returns how many whole bytes it has used.
+@overflow(wrap)
+priv fn Stream.go(mut s: Stream, input: [u8], mut out: Vec<u8>, most: u64) -> u64 fails { bzip.Error } {
+    let at: u64 = 0
+    s.is_full = false
+    loop {
+        match s.part {
+            .Header => {
+                // Some programs fill with zeros up to the size of a block.
+                while s.has_files && at < input.len() && input[at] == 0 { at += 1 }
+                if at == input.len() { return at }
+                let .Some(end) = bzip.frame.read_header(input, at, s.format, mut s.names)? else {
+                    // Nobody has to keep a name without end.
+                    if input.len() - at > LONGEST_HEADER { fail bzip.Error.BadHeader }
+                    return at
+                }
+                if end - at > LONGEST_HEADER { fail bzip.Error.BadHeader }
+                at = end
+                s.names = bzip.frame.Names {}
+                s.part = .Body
+                s.inflater.restart()
+                s.sum = bzip.frame.new_sum(s.format)
+                // From the start of the window again: its copies do not reach the file before.
+                s.pos = 0
+                s.size = 0
+            }
+            .Body => {
+                at = s.body(input, at, mut out, most)?
+                if s.part == .Body { return at }
+            }
+            .Trailer => {
+                let size = bzip.frame.trailer_size(s.format)
+                if input.len() - at < size { return at }
+                bzip.frame.check_trailer(input, at, s.format, s.sum.value, s.size)?
+                at += size
+                s.has_files = true
+                s.part = if s.format == .Gzip { .Header } else { .End }
+            }
+            .End => return at
+        }
+    }
+}
+
+/// Decodes blocks from the byte `at` on, until the last one or while there is input. Returns how many whole bytes are used.
+@overflow(wrap)
+priv fn Stream.body(mut s: Stream, input: [u8], at: u64, mut out: Vec<u8>, most: u64) -> u64 fails { bzip.Error } {
+    if s.room.is_empty() { s.room = Vec.filled(WINDOW + STEP_OUT + ROOM, 0) }
+    let p = Place { bit: at * 8 + s.bit, pos: s.pos }
+    loop {
+        if s.inflater.is_raw_next(input, mut p)? {
+            let raw = s.inflater.take_raw(input, mut p, STEP_OUT)
+            let made = std.num.min(raw.len(), s.left)
+            s.pass(raw[..made], mut out)
+            if raw.len() > made { fail bzip.Error.OutputTooLarge }
+            p.pos = s.pos
+            if out.len() >= most {
+                s.is_full = true
+                s.bit = p.bit & 7
+                return p.bit >> 3
+            }
+            if !raw.is_empty() { continue }
+        }
+        let from = p.pos
+        let dst = s.room.view_of_mut()
+        // All that comes before what is wrong comes out, for it to be the same with any pieces.
+        let need = try s.inflater.go(input, mut dst, mut p, mut s.sum)
+        let made = std.num.min(p.pos - from, s.left)
+        out.push_bytes(s.room.view_of()[from..from + made])
+        if p.pos - from > made { fail bzip.Error.OutputTooLarge }
+        s.left -= made
+        s.size += made
+        s.pos = p.pos
+        match need? {
+            .Room => {
+                let gone = p.pos - WINDOW
+                s.room.copy_within(0, gone, WINDOW)
+                p.pos = WINDOW
+                s.pos = WINDOW
+                s.sum.pos = WINDOW
+                if out.len() >= most {
+                    s.is_full = true
+                    s.bit = p.bit & 7
+                    return p.bit >> 3
+                }
+            }
+            .Input => {
+                s.bit = p.bit & 7
+                return p.bit >> 3
+            }
+            .Nothing => {
+                s.bit = 0
+                s.part = .Trailer
+                return p.bit + 7 >> 3
+            }
+        }
+    }
+}
+
+/// Passes straight to `out` bytes that were not compressed, and leaves in the window those of the last ones that a copy can bring.
+@overflow(wrap)
+priv fn Stream.pass(mut s: Stream, raw: [u8], mut out: Vec<u8>) {
+    // Nothing comes after the last block, and what is left of this one takes the place of what is before.
+    let needed = if s.inflater.last { 0 } else { WINDOW.saturating_sub(s.inflater.left) }
+    let kept = std.num.min(raw.len(), needed)
+    let first = raw.len() - kept
+    if s.pos + kept > WINDOW + STEP_OUT {
+        s.room.copy_within(0, s.pos - (WINDOW - kept), WINDOW - kept)
+        s.pos = WINDOW - kept
+    }
+    let at: u64 = 0
+    s.sum.pos = 0
+    while at < raw.len() {
+        let end = std.num.min(at + NEAR_ENOUGH, raw.len())
+        s.sum.add(raw, end)
+        out.push_bytes(raw[at..end])
+        if end > first {
+            let from = std.num.max(at, first)
+            copy_all(mut s.room[s.pos..s.pos + end - from], raw[from..end])
+            s.pos += end - from
+        }
+        at = end
+    }
+    s.sum.pos = s.pos
+    s.left -= raw.len()
+    s.size += raw.len()
+}
+
+/// Whether it is in a block without compression.
+fn Stream.is_raw(s: Stream) -> bool { s.inflater.stage == .Stored }
+
+/// Whether what comes next is the header of a file.
+fn Stream.is_between(s: Stream) -> bool { s.part == .Header }
+
+/// Whether nothing else is of the stream.
+fn Stream.is_ended(s: Stream) -> bool { s.part == .End }
+
+/// Whether a [[Strip]] can go on from where it is. In the middle of the header of a file it cannot, because what is held can be long.
+fn Stream.can_leave(s: Stream) -> bool { s.part == .Body || s.part == .Header && s.held.is_empty() }
+
+/// Leaves in `places`, as [[Strip.follow]] takes it, what the next copies can bring from before. Answers how many bytes that is.
+@overflow(wrap)
+fn Stream.leave_window(s: Stream, mut places: Vec<u8>) -> u64 {
+    let known = if s.part == .Body { std.num.min(s.pos, WINDOW) } else { 0 }
+    let end = places.len()
+    let _ = std.slice.copy_from(mut places[end - known..end], s.room.view_of()[s.pos - known..s.pos])
+    known
+}

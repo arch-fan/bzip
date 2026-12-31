@@ -1,0 +1,68 @@
+# Developer tools and tasks. Versions are exact, and mise.lock holds the download URL and
+# checksum of each tool. Nothing comes from the system, not even a C compiler.
+
+min_version = "2026.11.6"
+
+[settings]
+lockfile = true
+
+[tools]
+# The Blood compiler and its standard library. Run it through tools/blood.
+"github:anomalyco/blood" = "0.0.28"
+# `zig cc` is the clang that Blood compiles and links with (tools/blood-cc). It also
+# builds the libraries of others.
+zig = "0.17.1"
+# Installs the skills that agents use here (apm.yml, mise run agents).
+apm = "0.40.1"
+# Releases: the next version, from the conventional commits, and its tag (cog.toml).
+cocogitto = "7.0.0"
+# GitHub's API, for the releases too.
+gh = "2.108.0"
+# The lints of the scripts in tools/ and of GitHub Actions (tools/lint).
+shellcheck = "0.12.0"
+actionlint = "1.7.12"
+
+[tasks.check]
+description = "Types, lints and tests: run it before every commit"
+# Blood has no formatter yet. Each test has 30 seconds if nothing else is said, and some take 20 where other programs run.
+run = ["tools/blood check", "tools/lint", "tools/blood test --timeout 120"]
+
+[tasks.lint]
+description = "Only the lints: of Blood, of dead code, of the scripts and of GitHub Actions"
+run = "tools/lint"
+
+[tasks.test]
+description = "Run the tests"
+run = "tools/blood test --timeout 120"
+
+[tasks.agents]
+description = "Install the skills for agents that apm.lock.yaml records"
+run = "apm install --frozen"
+
+[tasks.conformance]
+description = "Try the library with those of others, and with thousands of inputs that are made up or broken (docs/conformance.md)"
+# A release build, because many cases are large. Arguments go to the last command:
+# `mise run conformance random` runs one group and `-j 2` uses two processes.
+run = ["tools/corpus", "tools/others", "tools/blood build conformance.main -o target/conformance/suite", "target/conformance/suite"]
+
+[tasks.capi]
+description = "Build the library for C in target/capi: lib/libblood_bzip.a, lib/libblood_bzip.so and include/libdeflate.h"
+run = "tools/capi"
+
+[tasks.capi-test]
+description = "Test the library for C with programs in C, and libdeflate with the same ones"
+depends = ["capi"]
+run = "tools/capi-test"
+
+[tasks.install-check]
+description = "Install the last commit from Git in an empty project and compress with it"
+run = "tools/install-check"
+
+[tasks.compare]
+description = "Compare size, time and memory with other libraries: `mise run compare fast small` tries one kind of core and one set of files"
+# Arguments go to the last command.
+run = ["tools/corpus large", "tools/compare-build", "tools/compare"]
+
+[tasks.readme-tables]
+description = "Measure the tables and the charts of the README again: some hours, on reserved cores. With --kept, only write them again"
+run = ["tools/corpus large", "tools/compare-build", "tools/readme-tables"]

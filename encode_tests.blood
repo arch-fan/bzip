@@ -1,0 +1,241 @@
+namespace bzip
+
+/// Every way to compress: each level, and without copies.
+fn all_ways() -> Vec<EncodeOptions> {
+    let all: Vec<EncodeOptions> = [EncodeOptions { level: Level(level) } for level in MIN_LEVEL..MAX_LEVEL + 1]
+    all.push(EncodeOptions { copies: false })
+    all
+}
+
+/// Compresses it in all the ways and opens it with this library and with Blood's, which can't be wrong in the same way.
+fn goes_around(mut c: Compressor, mut d: Decompressor, bytes: [u8]) fails { Error } {
+    for options in all_ways() {
+        let gz: Vec<u8> = [9]
+        let size = c.compress_into(bytes, options, mut gz)
+        assert gz[0] == 9 && gz.len() == size + 1 && size <= compress_bound(bytes.len(), .Gzip)
+        let out: Vec<u8> = []
+        let _ = d.decompress_into(gz.view_of()[1..], .Gzip, bytes.len(), mut out)?
+        assert out.view_of() == bytes
+        assert is_opened(gz.view_of()[1..], bytes)
+    }
+}
+
+/// Whether Blood's library gets `bytes` from it.
+priv fn is_opened(gz: [u8], bytes: [u8]) -> bool {
+    let nothing: Vec<u8> = [0]
+    let out = std.compress.gzip.decompress(gz, bytes.len()) ?? nothing
+    out.view_of() == bytes
+}
+
+/// Sizes near those that something changes at.
+priv const SIZES: [u64; 28] = [
+    0, 1, 2, 3, 4, 5, 8, 31, 32, 33, 258, 259, 511, 512, 513, 4096, 8191, 8192, 8193, 8449, 16385, 32767, 32768, 32769, 40961, 65535,
+    65537, 131073,
+]
+
+test "goes around: one byte again and again" {
+    let (c, d) = (Compressor.new(), Decompressor.new())
+    for size in SIZES { goes_around(mut c, mut d, Vec.filled(size, 0u8))? }
+}
+
+test "goes around: words" {
+    let (c, d) = (Compressor.new(), Decompressor.new())
+    for size in SIZES {
+        let bytes = words(size + 1, size)
+        bytes.truncate(size)
+        goes_around(mut c, mut d, bytes)?
+    }
+}
+
+test "goes around: bytes without order" {
+    let (c, d) = (Compressor.new(), Decompressor.new())
+    for size in SIZES { goes_around(mut c, mut d, disorder(size + 1, size))? }
+}
+
+test "never takes much more than what there was" {
+    let c = Compressor.new()
+    for size in SIZES {
+        let bytes = disorder(size, size)
+        for way in all_ways() {
+            let format: Format = match (size + way.level.to_u64()) % 3 { 0 => .Gzip, 1 => .Zlib, _ => .Deflate }
+            let most = compress_bound(size, format)
+            let options = EncodeOptions { format, ..way }
+            let room: Vec<u8> = Vec.filled(most, 0)
+            let .Some(written) = c.compress_to_slice(bytes, options, mut room) else { fail Error.OutputTooLarge }
+            assert room.view_of()[0..written] == compress_with_options(bytes, options).view_of()
+            if way.level == MIN_LEVEL { assert written == most }
+            assert c.compress_to_slice(bytes, options, mut room[0..written]) == .Some(written)
+            assert c.compress_to_slice(bytes, options, mut room[0..written - 1]) is .None
+        }
+    }
+}
+
+test "goes around by several threads" {
+    let d = Decompressor.new()
+    // The last piece of the fifth one has the size whose Adler-32 needs the largest numbers to be joined.
+    for size in [0u64, 1, 1_048_560, 1_048_561, 1_114_080, 2_500_000] {
+        let bytes = words(size + 1, size / 2)
+        bytes.push_bytes(disorder(size, size))
+        bytes.truncate(size)
+        for (level, format) in [(0u8, Format.Gzip), (1, .Zlib), (1, .Gzip), (6, .Deflate)] {
+            let options = EncodeOptions { level: Level(level), format }
+            let all = provide { std.tasks.PoolTasks } { compress_parallel(bytes, options) }
+            assert all.len() <= compress_bound(size, format)
+            let out: Vec<u8> = []
+            let _ = d.decompress_into(all, format, size, mut out)?
+            assert out.view_of() == bytes.view_of()
+        }
+    }
+}
+
+test "goes around: the same again from near and from far" {
+    let (c, d) = (Compressor.new(), Decompressor.new())
+    for period in [2u64, 3, 7, 8, 9, 31, 33, 257, 258, 259, 1000, 8192, 32767, 32768, 32769, 40000] {
+        let once = disorder(period, period)
+        let bytes: Vec<u8> = []
+        for i in 0..100_000u64 { bytes.push(once[i % period]) }
+        goes_around(mut c, mut d, bytes)?
+    }
+}
+
+test "goes around: long runs with something else between them" {
+    let (c, d) = (Compressor.new(), Decompressor.new())
+    for seed in 0..24u64 {
+        let state = seed + 1
+        let bytes: Vec<u8> = []
+        while bytes.len() < 60_000 {
+            state = next(state)
+            // Runs of 1 to 2^(1 + seed % 12) bytes, and between them some that were there before.
+            let n = 1 + (state >> 40) % (2u64 << seed % 12)
+            let byte = (state >> 33).to_u8() & 3
+            let far = 1 + (state >> 20) % 5000
+            for _ in 0..n { bytes.push(byte) }
+            if state >> 63 == 1 && bytes.len() > far {
+                for _ in 0..n / 2 + 3 { bytes.push(bytes[bytes.len() - far]) }
+            }
+        }
+        goes_around(mut c, mut d, bytes)?
+    }
+}
+
+test "goes around: long runs, and then nothing that comes up again" {
+    let (c, d) = (Compressor.new(), Decompressor.new())
+    for size in [8000u64, 8192, 8200, 16000] {
+        let bytes = Vec.filled(size, 0u8)
+        bytes.push_bytes(disorder(size, 50_000))
+        bytes.push_bytes(Vec.filled(size, 7u8))
+        goes_around(mut c, mut d, bytes)?
+    }
+}
+
+test "goes around: what is before the start isn't zeros" {
+    let (c, d) = (Compressor.new(), Decompressor.new())
+    for seed in 1..200u64 {
+        let state = seed
+        let bytes: Vec<u8> = []
+        // One zero in `1 + seed % 5` bytes, and between them any.
+        for _ in 0..seed * 31 {
+            state = next(state)
+            bytes.push(if (state >> 40) % (1 + seed % 5) == 0 { 0 } else { (state >> 20).to_u8() })
+        }
+        goes_around(mut c, mut d, bytes)?
+    }
+}
+
+test "goes around: an image, whose copies are few until there are many" {
+    let (c, d) = (Compressor.new(), Decompressor.new())
+    for width in [64u64, 512, 1000] {
+        let state = width
+        let bytes: Vec<u8> = []
+        let line = disorder(width, width)
+        for i in 0..300_000u64 {
+            state = next(state)
+            // Each row is nearly as the one before, and from the middle on, some are just that one.
+            let k = i % width
+            let is_same = i > 100_000 && i / width % 3 != 0
+            if !is_same && state >> 62 == 0 { line[k] = line[k] ^ (state >> 40).to_u8() & 3 }
+            bytes.push(line[k])
+        }
+        goes_around(mut c, mut d, bytes)?
+    }
+}
+
+test "goes around: short texts and numbers" {
+    let (c, d) = (Compressor.new(), Decompressor.new())
+    for size in [31u64, 599, 600, 601, 1000, 1200, 2049, 5000, 8191] {
+        let bytes = words(size + 1, size)
+        bytes.truncate(size)
+        goes_around(mut c, mut d, bytes)?
+        let state = size
+        for i in 0..size {
+            state = next(state)
+            // Digits, and now and then what separates them.
+            bytes[i] = if state >> 61 == 0 { 46 } else { 48 + ((state >> 40) % 10).to_u8() }
+        }
+        goes_around(mut c, mut d, bytes)?
+    }
+}
+
+test "what was compressed before changes nothing" {
+    let used = Compressor.new()
+    for size in [100_000u64, 1, 700, 1500, 40_000, 3000, 8193, 600] {
+        let bytes = words(size + 1, size)
+        for options in all_ways() {
+            let (first, second): (Vec<u8>, Vec<u8>) = ([], [])
+            let new = Compressor.new()
+            let _ = used.compress_into(bytes, options, mut first)
+            let _ = new.compress_into(bytes, options, mut second)
+            assert first.view_of() == second.view_of()
+        }
+        let _ = used.compress_into(disorder(size, 20_000), .standard(), mut [])
+        // This leaves it with all the levels in what they do for what repeats itself.
+        for options in all_ways() { let _ = used.compress_into(Vec.filled(20_000, 0u8), options, mut []) }
+    }
+}
+
+test "goes around: a run up to the end" {
+    let (c, d) = (Compressor.new(), Decompressor.new())
+    for seed in 0..300u64 {
+        // What comes after the end is zeros too, so the copies go on there.
+        let bytes = disorder(seed + 1, seed * 7 % 530)
+        bytes.push_bytes(Vec.filled(200 + seed * 5, 0u8))
+        goes_around(mut c, mut d, bytes)?
+    }
+}
+
+test "what repeats itself takes little" {
+    let c = Compressor.new()
+    let once = disorder(7, 30_000)
+    // How far the same comes up again, and the most that 300,000 bytes can take: what is new, some more for each copy, and the headers.
+    for (period, most) in [(1u64, 1200u64), (2, 1200), (7, 1200), (300, 2100), (5000, 7600), (30_000, 33_700)] {
+        let bytes: Vec<u8> = []
+        for i in 0..300_000u64 { bytes.push(once[i % period]) }
+        for level in MIN_LEVEL + 1..MAX_LEVEL + 1 {
+            assert c.compress_into(bytes, EncodeOptions { level: Level(level) }, mut []) <= most
+        }
+    }
+}
+
+test "level 0 goes straight to a slice, in whatever size" {
+    let c = Compressor.new()
+    let d = Decompressor.new()
+    for format in [Format.Gzip, .Zlib, .Deflate] {
+        for size in [0u64, 1, 31, 63, 64, 65, 127, 1_000, 4_095, 4_097, 5_504, 5_567, 5_569, 65_535, 65_536, 131_071, 200_000, 2_100_000] {
+            let bytes = disorder(size, size)
+            // The bytes that make the sums of zlib the largest.
+            if size % 2 == 0 { bytes = Vec.filled(size, 255u8) }
+            let options = EncodeOptions { level: Level(0), format }
+            let room: Vec<u8> = Vec.filled(compress_bound(size, format), 7)
+            let n = room.len()
+            assert c.compress_to_slice(bytes, options, mut room[..n]) == .Some(n)
+            let whole: Vec<u8> = []
+            assert c.compress_into(bytes, options, mut whole) == n
+            assert whole == room
+            let opened: Vec<u8> = []
+            assert d.decompress_into(room.view_of(), format, size, mut opened)? == size
+            assert opened == bytes
+            // One byte less is not enough.
+            assert c.compress_to_slice(bytes, options, mut room[..n - 1]) == .None
+        }
+    }
+}

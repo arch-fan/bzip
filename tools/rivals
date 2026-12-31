@@ -1,0 +1,43 @@
+#!/bin/sh
+# Downloads the sources of the other libraries that this one is compared and tested with, each at one commit, in target/rivals/NAME:
+#   rivals NAME...
+# Does nothing with those that are already there.
+set -eu
+root=$(cd "$(dirname "$0")/.." && pwd)
+
+# The last version of each one, on 2026-12-31.
+where() {
+  case $1 in
+    # v1.27
+    libdeflate) echo https://github.com/ebiggers/libdeflate d168ceba9e89e6db03f463dfb0b05e1cf5dd2cf3 ;;
+    # v2.32.1
+    isa-l) echo https://github.com/intel/isa-l 7c3479e0a9dac17f448603ec1ad64c7c625f530c ;;
+    # v1.4
+    zlib) echo https://github.com/madler/zlib 99623ef7097352da7993ba614161fd6a311e046e ;;
+    # 2.3.3
+    zlib-ng) echo https://github.com/zlib-ng/zlib-ng 12731092979c6d07f42da27da673a9f6c7b13586 ;;
+    # v0.6.10
+    zlib-rs) echo https://github.com/trifectatechfoundation/zlib-rs ead6f425b038de4a274cc51efafa9a968c5cc6cd ;;
+    # v2.8
+    pigz) echo https://github.com/madler/pigz fe4894f57739e3039a2ffc2a2a360d35e19bacbe ;;
+    # zopfli-1.0.3
+    zopfli) echo https://github.com/google/zopfli bd64b2f0553d4f1ef4e6627647c5d9fc8c71ffc0 ;;
+    # The last commit: its last version, 0.9.6, is older.
+    ect) echo https://github.com/fhanau/Efficient-Compression-Tool 70cd6502af54022f3426fee6d5e78250eaf5b6ec ;;
+    *) echo "rivals: there is no $1" >&2; exit 2 ;;
+  esac
+}
+
+for name do
+  # Its address and its commit: two words.
+  # shellcheck disable=SC2046
+  set -- $(where "$name")
+  src=$root/target/rivals/$name
+  [ -d "$src/.git" ] && [ "$(git -C "$src" rev-parse --quiet --verify HEAD)" = "$2" ] && continue
+  mkdir -p "$src"
+  git -C "$src" init --quiet
+  # Blood walks target/ too, and refuses to load a package with a symbolic link in it.
+  git -C "$src" config core.symlinks false
+  git -C "$src" fetch --quiet --depth 1 "$1" "$2"
+  git -C "$src" checkout --quiet --force --detach "$2"
+done

@@ -1,0 +1,69 @@
+/// What a loop knows of itself when it is compiled.
+///
+/// The loops that all the bytes go through have some options, and each way of them is compiled apart, as a function of its own whose options
+/// are types. If they were arguments, of a function that goes inside another one for each way, all that it calls would be one level deeper. And
+/// Blood only takes a few functions of the second level from one part of the program to another one: how fast this is would hang on what else
+/// there is in the program.
+namespace bzip.deflate
+
+/// An option that is on or off.
+trait Flag {
+    fn is_on() -> bool
+}
+
+@derive(Copy)
+struct Yes {}
+@derive(Copy)
+struct No {}
+
+impl Flag for Yes {
+    @inline(always)
+    fn is_on() -> bool { true }
+}
+impl Flag for No {
+    @inline(always)
+    fn is_on() -> bool { false }
+}
+
+/// A number.
+trait Count {
+    fn count() -> u64
+}
+
+@derive(Copy)
+struct Three {}
+@derive(Copy)
+struct Four {}
+@derive(Copy)
+struct Five {}
+@derive(Copy)
+struct Six {}
+@derive(Copy)
+struct Seven {}
+@derive(Copy)
+struct Sixteen {}
+
+impl Count for Three {
+    @inline(always)
+    fn count() -> u64 { 3 }
+}
+impl Count for Four {
+    @inline(always)
+    fn count() -> u64 { 4 }
+}
+impl Count for Five {
+    @inline(always)
+    fn count() -> u64 { 5 }
+}
+impl Count for Six {
+    @inline(always)
+    fn count() -> u64 { 6 }
+}
+impl Count for Seven {
+    @inline(always)
+    fn count() -> u64 { 7 }
+}
+impl Count for Sixteen {
+    @inline(always)
+    fn count() -> u64 { 16 }
+}

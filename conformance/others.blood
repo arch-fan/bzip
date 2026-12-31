@@ -1,0 +1,32 @@
+/// The other libraries. What each function does is in others.c.
+namespace conformance
+
+shareable extern service Others {
+    /// In how many ways [[Others.pack]] can compress.
+    fn ways() -> u64 = "others_ways"
+    /// How many bytes it is, or less than zero if that way does not do it.
+    fn pack(way: u64, format: u32, input: [u8], mut output: [u8]) -> i64 = "others_compress"
+    /// How many bytes come out, [[TOO_LARGE]] if they do not fit, or -1 if it does not take the input.
+    fn open(library: u32, format: u32, input: [u8], mut output: [u8]) -> i64 = "others_decompress"
+    /// The same with zlib, for a stream that may stop before its end.
+    fn open_start(format: u32, input: [u8], mut output: [u8]) -> i64 = "others_decompress_part"
+}
+
+const TOO_LARGE: i64 = -2
+
+/// The ones that open what this library writes, in the order of others.c.
+const OPENERS: [str; 3] = ["zlib", "libdeflate", "ISA-L"]
+
+const FORMATS: [bzip.Format; 3] = [.Gzip, .Zlib, .Deflate]
+
+fn number_of(format: bzip.Format) -> u32 { match format { .Gzip => 0, .Zlib => 1, .Deflate => 2 } }
+
+/// What `input` is compressed in that way, if it does it.
+fn pack_with(way: u64, format: bzip.Format, input: [u8]) -> Option<Vec<u8>> needs { Others } {
+    // Flushes after each few bytes take room.
+    let out: Vec<u8> = Vec.filled(input.len() * 2 + 1000, 0u8)
+    let size = Others.pack(way, number_of(format), input, mut out.view_of_mut())
+    if size < 0 { return .None }
+    out.truncate(size.to_u64())
+    .Some(out)
+}

@@ -1,0 +1,5 @@
+/* What libblood_bzip.so exports: only the functions of libdeflate.h, and nothing of Blood. */
+{
+  global: libdeflate_*;
+  local: *;
+};

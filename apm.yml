@@ -1,0 +1,12 @@
+# What agents working on this repository are given. `mise run agents` installs exactly
+# what apm.lock.yaml records. AGENTS.md says how to work here; this file says with what.
+name: bzip
+version: 0.0.0
+description: Skills for agents working on bzip
+targets:
+  - claude
+
+dependencies:
+  apm:
+    # The official Blood skill at tag v0.0.28, the version of the compiler (mise.toml).
+    - anomalyco/blood/skills/blood#c3b7430d145ebedb7248e0b92a86780d14c8c211

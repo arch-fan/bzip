@@ -1,0 +1,178 @@
+/// What the last tokens were like, to guess what the next ones will take.
+namespace bzip.deflate
+
+/// What a byte takes for copies of three to be worth it, and for them not to be, in 256ths of a bit.
+priv const MUCH: u64 = 1792
+priv const LITTLE: u64 = 1664
+
+/// The shortest length of each symbol.
+priv const LEAST_LENGTH: [u16; 29] = [
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258,
+]
+
+/// About how many of the first bytes are looked at to guess what each one will take, at the most.
+priv const SAMPLES: u64 = 512
+
+/// How many times each symbol has come up, those of long ago less and less.
+struct Lately {
+    counts: [u32; 320]
+    /// How many bytes the shortest copies to look for have.
+    key: u64
+}
+
+/// As if there had been the bytes that `start` has, and few short lengths and far distances.
+@overflow(wrap)
+fn Lately.new(start: [u8]) -> Lately {
+    let l = Lately { counts: [0; 320], key: 3 }
+    for i in 0..256u64 { l.counts[i] = 16 }
+    // Some of them are enough.
+    let size = std.num.min(start.len(), 4096)
+    let step = size / SAMPLES + 1
+    let i: u64 = 0
+    while i < size {
+        l.counts[start[i].to_u64()] += 4 * step.to_u32()
+        i += step
+    }
+    for i in 0..29u64 { l.counts[257 + i] = (2048 / (3 * i + 3)).to_u32() + 1 }
+    for i in 0..30u64 { l.counts[FAR + i] = (i.to_u32() + 10) * 2 }
+    l
+}
+
+/// Takes note of the symbols that the last part had.
+@overflow(wrap)
+fn Lately.learn(mut l: Lately, counts: [u32; 320]) {
+    for i in 0..SYMBOLS { l.counts[i] = l.counts[i] - (l.counts[i] >> 2) + 16 * counts[i] + 1 }
+}
+
+/// Sets how many bytes the shortest copies to look for have. Three of them take less than a copy only if each one takes much, and in the
+/// other case looking for those copies hides longer ones.
+@overflow(wrap)
+fn Lately.set_key(mut l: Lately) {
+    let all: u32 = 0
+    let bytes: u64 = 0
+    let logs: u64 = 0
+    for i in 0..286u64 { all += l.counts[i] }
+    for i in 0..256u64 {
+        bytes += l.counts[i].to_u64()
+        logs += l.counts[i].to_u64() * log2(l.counts[i]).to_u64()
+    }
+    let bits = bytes * log2(all).to_u64() - logs
+    // What was in the tables is lost, so it doesn't change for little.
+    if bits > bytes * MUCH { l.key = 3 }
+    if bits < bytes * LITTLE { l.key = 4 }
+}
+
+/// How many 256ths of a bit each byte of the input takes, one with another, or two bits if it is not much less. It is what a copy that goes past
+/// the end of what is planned saves with each one. If that were more than what the cheapest byte takes, the last copy would always give way to
+/// one that starts later.
+@overflow(wrap)
+fn Lately.each_byte(l: Lately) -> u32 {
+    let (near, far) = (0u32, 0u32)
+    let logs: u64 = 0
+    let places: u64 = 0
+    for i in 0..286u64 { near += l.counts[i] }
+    for i in 0..30u64 { far += l.counts[FAR + i] }
+    for i in 0..256u64 {
+        places += l.counts[i].to_u64()
+        logs += l.counts[i].to_u64() * log2(l.counts[i]).to_u64()
+    }
+    let extra: u64 = 0
+    for i in 0..29u64 {
+        let (count, other) = (l.counts[END + 1 + i].to_u64(), l.counts[FAR + i].to_u64())
+        places += count * LEAST_LENGTH[i].to_u64()
+        logs += count * log2(count.to_u32()).to_u64() + other * log2(other.to_u32()).to_u64()
+        extra += count * EXTRA[END + 1 + i].to_u64() + other * EXTRA[FAR + i].to_u64()
+    }
+    let bits = near.to_u64() * log2(near).to_u64() + far.to_u64() * log2(far).to_u64() - logs + extra * 256
+    if bits < places * 384 { (bits / places).to_u32() } else { 512 }
+}
+
+/// As if there had been as many copies as there could be, if there were few: when nothing uses them they seem to take much, and because of
+/// that nothing uses them. Otherwise, or where nothing is known yet, returns nothing.
+@overflow(wrap)
+fn Lately.doubt(l: Lately) -> Option<Lately> {
+    let bytes: u32 = 0
+    let copies: u32 = 0
+    for i in 0..256u64 { bytes += l.counts[i] }
+    for i in 0..29u64 { copies += l.counts[END + 1 + i] }
+    if copies * 16 > bytes { return .None }
+    let other = Lately { counts: l.counts, key: 3 }
+    for i in 0..29u64 { other.counts[END + 1 + i] = bytes / (4 * (i.to_u32() + 1)) }
+    for i in 0..30u64 { other.counts[FAR + i] = i.to_u32() + 10 }
+    .Some(other)
+}
+
+/// What a copy of the length 0 would be in [[Lately.guess]], after the bytes.
+priv const NO_COPY: u16 = 255
+priv const OUT: u16 = 256
+
+/// How much each thing comes up in the guess before anything is counted: a byte, a short length and a far distance.
+priv const SOME_BYTES: u32 = 8
+priv const SOME_LENGTHS: u64 = 512
+priv const SOME_FARS: u32 = 2
+/// In how many symbols the lengths of 15 or more are, as far as it is guessed.
+priv const LONG_ONES: u64 = 8
+
+/// Guesses what the first part will have from what a walk through the first `rows` rows of each piece finds. The longest copy of a place is
+/// taken, if that of the next place isn't longer.
+@inline(never)
+@overflow(wrap)
+fn Lately.guess(mut l: Lately, rows: u64, mut r: Rows) {
+    if rows > ROWS { return }
+    let logs = twice(std.simd.u8x16.from_array(LOGS))
+    let half = std.simd.u32x8.splat(16)
+    let high = std.simd.u32x8.splat(0xffff_0000)
+    let one = all16(1)
+    let after = all16(0)
+    let i = rows
+    while i > 0 {
+        i -= 1
+        let place = (i & (ROWS - 1)) * 16
+        let evens = std.simd.u32x8.load_slice(r.sames, place)
+        let odds = std.simd.u32x8.load_slice(r.sames, place + 8)
+        let same = halves(evens & ~high | odds << half)
+        let on = same >> all16(8) | halves(evens >> half | odds & high) << all16(8)
+        let near = std.simd.u16x16.load_slice(r.nears, place)
+        let known = look_up(logs, (((on + one) & ~on) * all16(0x135e)) >> all16(12) | all16(0x8000))
+        let long = std.simd.u16x16.select(near == all16(0), all16(0), known)
+        let short = std.simd.u16x16.load_slice(r.short_numbers, place)
+        let is_long = long > short
+        let length = std.simd.u16x16.select(is_long, long, short)
+        let own_near = std.simd.u16x16.select(is_long, near, std.simd.u16x16.load_slice(r.short_nears, place))
+        let is_copy = (length >= all16(4)) & (after <= length)
+        let symbol = most_of(symbol_of(own_near), all16(256)) - all16(255)
+        let byte = std.simd.u16x16.load_slice(r.bytes, place) >> all16(8)
+        let step = std.simd.u16x16.select(is_copy, (length + all16(NO_COPY)) | symbol << all16(10), byte)
+        std.simd.u16x16.store_slice(step, mut r.guesses, place)
+        after = length
+    }
+    // After the last row they wait for the others.
+    std.simd.u16x16.store_slice(all16(OUT), mut r.guesses, rows * 16)
+    let ends = [0u32; 1024]
+    let fars = [0u32; 64]
+    for k in 0..4u64 {
+        // Four pieces at once.
+        let (a, b, c, d) = (0u64, 0u64, 0u64, 0u64)
+        while a < rows || b < rows || c < rows || d < rows {
+            a += walk_on(r.guesses, std.num.min(a, rows), k * 4, mut ends, mut fars)
+            b += walk_on(r.guesses, std.num.min(b, rows), k * 4 + 1, mut ends, mut fars)
+            c += walk_on(r.guesses, std.num.min(c, rows), k * 4 + 2, mut ends, mut fars)
+            d += walk_on(r.guesses, std.num.min(d, rows), k * 4 + 3, mut ends, mut fars)
+        }
+    }
+    for i in 0..256u64 { l.counts[i] = SOME_BYTES + ends[i] }
+    for i in 0..29u64 { l.counts[END + 1 + i] = (SOME_LENGTHS / (3 * i + 3)).to_u32() + 1 }
+    for length in 4..15u64 { l.counts[END + 1 + (LENGTH_SYMBOL[length] & 31).to_u64()] += ends[(NO_COPY.to_u64() + length) & 1023] }
+    for i in 11..11 + LONG_ONES { l.counts[END + 1 + i] += ends[NO_COPY.to_u64() + 15] / LONG_ONES.to_u32() }
+    for i in 0..30u64 { l.counts[FAR + i] = (i.to_u32() + 10) * SOME_FARS + fars[i + 1] }
+}
+
+/// Counts what there is at a place of a piece, and says how long it is.
+@inline(always)
+@overflow(wrap)
+priv fn walk_on(steps: [u16; 1040], row: u64, lane: u64, mut ends: [u32; 1024], mut fars: [u32; 64]) -> u64 {
+    let step = steps[(row & 127) * 16 + (lane & 15)].to_u64()
+    ends[step & 1023] += 16
+    fars[step >> 10 & 63] += 16
+    std.num.max(step & 1023, NO_COPY.to_u64() + 1) - NO_COPY.to_u64()
+}

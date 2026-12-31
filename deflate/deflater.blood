@@ -1,0 +1,243 @@
+/// From bytes to blocks.
+namespace bzip.deflate
+
+/// What makes the blocks.
+@derive(Copy, Eq)
+enum Engine {
+    /// They have the input as it is.
+    Raw
+    /// Only its bytes.
+    Bytes
+    Fast
+    Plan
+    /// Does all by itself.
+    Dense
+}
+
+fn engine_of(options: bzip.EncodeOptions) -> Engine {
+    match options.level {
+        0 => .Raw
+        _ if !options.copies => .Bytes
+        x if x <= 4 => .Fast
+        x if x < DENSE => .Plan
+        _ => .Dense
+    }
+}
+
+/// What compresses, and all that it keeps from one input to the next one.
+struct Deflater {
+    window: Window
+    engine: Engine
+    fast: Fast
+    plan: Plan
+    blocks: Blocks
+    /// None until a level needs it.
+    dense: Vec<Dense>
+}
+
+fn Deflater.new() -> Deflater {
+    Deflater { window: Window.new(), engine: .Raw, fast: Fast.new(), plan: Plan.new(), blocks: Blocks.new(), dense: [] }
+}
+
+/// Starts another input, of about `size` bytes, the first of which are those of `start`.
+fn Deflater.restart(mut d: Deflater, options: bzip.EncodeOptions, size: u64, start: [u8]) {
+    let level = options.level
+    d.engine = engine_of(options)
+    match d.engine {
+        .Raw | .Bytes => d.blocks.pen.writer = Writer.new()
+        .Fast | .Plan => {
+            d.window.copied = 0
+            if d.engine == .Fast { d.fast.restart(level, size) } else { d.plan.restart(level, size, start) }
+            d.blocks.restart(size, care_of(level))
+        }
+        .Dense => {
+            if d.dense.is_empty() { d.make_dense() }
+            d.dense[0].restart(level)
+        }
+    }
+}
+
+/// Apart, as in [[Plan.make_rows]].
+@inline(never)
+priv fn Deflater.make_dense(mut d: Deflater) { d.dense.push(Dense.new()) }
+
+priv fn care_of(level: u8) -> Care {
+    match level {
+        x if x <= 3 => Care { steps: 1, open: 2, fewest: 8192, least: 2500.0, is_exact: false }
+        4 => Care { steps: 1, open: 2, fewest: 1024, least: 60.0, is_exact: true }
+        5 => Care { steps: 1, open: 2, fewest: 2048, least: 60.0, is_exact: true }
+        x if x <= 8 => Care { steps: 1, open: 3, fewest: 0, least: 60.0, is_exact: true }
+        _ => Care { steps: 2, open: 5, fewest: 0, least: 60.0, is_exact: true }
+    }
+}
+
+/// Compresses all of `data` to the end of `out`, to [[raw_size]] bytes at most. If it is not the last of the input, the end of the stream is
+/// not there, but it ends in a whole byte.
+fn Deflater.whole(
+    mut d: Deflater, options: bzip.EncodeOptions, data: [u8], is_last: bool, mut sum: bzip.inflate.Sum, mut out: Vec<u8>,
+) {
+    let before = out.len()
+    let (nowhere, size): ([u8; 0], u64) = ([], 0)
+    d.blocks_of(options, data, is_last, mut sum, mut out, mut nowhere[..], mut size)
+    if out.len() - before > raw_size(data.len()) {
+        out.truncate(before)
+        d.blocks.pen.writer = Writer.new()
+        d.blocks.pen.raw(data, is_last, mut out)
+    }
+}
+
+/// The same to the start of `room`, with little of it at once in `out`, which has to be empty. Returns how many bytes it is, or `None` if they
+/// don't fit.
+fn Deflater.to_slice(
+    mut d: Deflater, options: bzip.EncodeOptions, data: [u8], mut sum: bzip.inflate.Sum, mut out: Vec<u8>, mut room: [u8],
+) -> Option<u64> {
+    if room.is_empty() { return .None }
+    if engine_of(options) == .Raw { return raw_to(data, mut sum, mut room) }
+    let new_sum = sum
+    let size: u64 = 0
+    d.blocks_of(options, data, true, mut sum, mut out, mut room, mut size)
+    if size <= std.num.min(raw_size(data.len()), room.len()) { return .Some(size) }
+    sum = new_sum
+    raw_to(data, mut sum, mut room)
+}
+
+/// Moves what there is in `out` to `room`, after the `size` bytes that it has, if it fits. In any case, counts it.
+priv fn move_out(mut out: Vec<u8>, mut room: [u8], mut size: u64) {
+    let end = size + out.len()
+    if end <= room.len() { let _ = std.slice.copy_from(mut room[size..end], out) }
+    size = end
+    out.clear()
+}
+
+/// How much of the input is given at once to what takes all of it.
+priv const WHOLE_PIECE: u64 = 1 << 20
+
+/// Compresses all of `data` to the end of `out`. If there is a `room`, each time that there is something in `out` it goes there, `size` is how much
+/// has gone, and when it doesn't fit this stops.
+@overflow(wrap)
+priv fn Deflater.blocks_of(
+    mut d: Deflater, options: bzip.EncodeOptions, data: [u8], is_last: bool, mut sum: bzip.inflate.Sum, mut out: Vec<u8>, mut room: [u8],
+    mut size: u64,
+) {
+    let is_apart = !room.is_empty()
+    if options.level == 1 && options.copies && is_last && data.len() <= PART {
+        if ready_for(data) is .Some(ready) {
+            d.short(ready, data, mut out)
+            sum.add(data, data.len())
+            if is_apart { move_out(mut out, mut room, mut size) }
+            return
+        }
+    }
+    d.restart(options, data.len(), data)
+    match d.engine {
+        .Raw => {
+            let at: u64 = 0
+            loop {
+                let end = std.num.min(at + MOST_RAW, data.len())
+                d.blocks.pen.raw(data[at..end], is_last && end == data.len(), mut out)
+                sum.add(data, end)
+                at = end
+                if at == data.len() { break }
+            }
+        }
+        .Fast | .Plan => d.blocks_by_parts(data, is_last, mut sum, mut out, mut room, mut size)
+        .Bytes | .Dense => {
+            let at: u64 = 0
+            loop {
+                let end = std.num.min(at + WHOLE_PIECE, data.len())
+                if d.engine == .Bytes {
+                    d.blocks.pen.bytes(data[at..end], is_last && end == data.len(), mut out)
+                } else {
+                    d.dense[0].push(data[at..end], mut out)
+                }
+                sum.add(data, end)
+                at = end
+                if at == data.len() { break }
+                if is_apart { move_out(mut out, mut room, mut size) }
+                if size > room.len() { return }
+            }
+            if d.engine == .Dense { d.dense[0].finish(is_last, mut out) } else { d.end(is_last, mut out) }
+            if is_apart { move_out(mut out, mut room, mut size) }
+        }
+    }
+}
+
+/// The same with the engines that go by parts.
+@overflow(wrap)
+priv fn Deflater.blocks_by_parts(
+    mut d: Deflater, data: [u8], is_last: bool, mut sum: bzip.inflate.Sum, mut out: Vec<u8>, mut room: [u8], mut size: u64,
+) {
+    let is_apart = !room.is_empty()
+    let (at, done): (u64, u64) = (0, 0)
+    while at < data.len() {
+        let some = std.num.min(data.len() - at, PART)
+        if is_inside(data, at) {
+            done = d.part(data[at - BEFORE..at + PART + AFTER], at, some, data.len() - at, done)
+        } else {
+            let from = d.window.load(data, at)
+            let around = std.mem.replace(mut d.window.room, [])
+            done = d.part(around[from..from + AROUND], at, some, data.len() - at, done)
+            d.window.room = move around
+        }
+        at += some
+        sum.add(data, at)
+        d.keep(data, 0, mut out)
+        if is_apart { move_out(mut out, mut room, mut size) }
+        if size > room.len() { return }
+    }
+    d.finish(data, is_last, mut out)
+    if is_apart { move_out(mut out, mut room, mut size) }
+}
+
+/// Compresses all of `data`, which is not longer than a part, with those codes.
+priv fn Deflater.short(mut d: Deflater, ready: Ready, data: [u8], mut out: Vec<u8>) {
+    d.window.copied = 0
+    d.engine = .Fast
+    d.fast.restart(1, data.len())
+    d.blocks.make_room(data.len())
+    let from = d.window.load(data, 0)
+    let room = std.mem.replace(mut d.window.room, [])
+    let _ = d.part(room[from..from + AROUND], 0, data.len(), data.len(), 0)
+    d.window.room = move room
+    d.blocks.write_ready(ready, data, mut out)
+    d.blocks.pen.end(mut out)
+}
+
+/// Takes the tokens of the last part, and writes the blocks that are decided. The input is `data` from the byte `base` on.
+fn Deflater.keep(mut d: Deflater, data: [u8], base: u64, mut out: Vec<u8>) {
+    d.blocks.base = base
+    if !d.blocks.can_wait() { d.take(data, mut out) }
+}
+
+priv fn Deflater.take(mut d: Deflater, data: [u8], mut out: Vec<u8>) {
+    let counts = d.blocks.keep(data, mut out)
+    if d.engine == .Plan { d.plan.lately.learn(counts) }
+}
+
+/// Writes all that there is up to a whole byte. If it `is_last`, that is the end.
+fn Deflater.finish(mut d: Deflater, data: [u8], is_last: bool, mut out: Vec<u8>) {
+    if d.engine == .Fast || d.engine == .Plan {
+        if !d.blocks.has_all() { d.take(data, mut out) }
+        d.blocks.finish(data, is_last, mut out)
+    } else if is_last {
+        d.blocks.pen.bytes([], true, mut out)
+    }
+    d.end(is_last, mut out)
+}
+
+/// Writes what makes it end in a whole byte.
+priv fn Deflater.end(mut d: Deflater, is_last: bool, mut out: Vec<u8>) {
+    if is_last { d.blocks.pen.end(mut out) } else { d.blocks.pen.raw([], false, mut out) }
+}
+
+/// Makes the tokens of a part. Returns how many bytes of the next one they have.
+fn Deflater.part(mut d: Deflater, around: [u8], at: u64, size: u64, left: u64, done: u64) -> u64 {
+    let tokens = d.blocks.tokens.view_of_mut()
+    let (past, made) = if d.engine == .Fast {
+        d.fast.part(around, at, size, left, done, mut tokens, d.blocks.made)
+    } else {
+        d.plan.part(around, at, size, left, done, mut tokens, d.blocks.made)
+    }
+    d.blocks.made = made
+    past
+}

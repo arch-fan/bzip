@@ -1,0 +1,293 @@
+/// From a copy to the next one, choosing among those of eight places in a row.
+///
+/// What is chosen is what takes the least up to where the farthest of them ends: the bytes before the copy, the copy, and what is left after
+/// it. How much each thing takes is a rough guess that never changes, but that is enough: the first copy found is seldom the best one.
+namespace bzip.deflate
+
+/// How many places there are in what is known of a part: those that come after it have no copy.
+const NEARS: u64 = 32768
+
+/// How many bits a byte takes, about.
+priv const FOR_A_BYTE: u16 = 6
+/// The most that what is left after a copy takes: another one.
+priv const FOR_THE_REST: u16 = 16
+
+/// The bits up to the one of each place, in 16 bits whose first one is that of the place before the first one.
+priv const UP_TO: [u16; 16] = [1, 3, 7, 15, 31, 63, 127, 255, 1, 3, 7, 15, 31, 63, 127, 255]
+priv const UP_TO_FEW: [u16; 16] = [1, 3, 7, 15, 1, 3, 7, 15, 1, 3, 7, 15, 1, 3, 7, 15]
+/// The highest bit of the lowest four and of the highest four.
+priv const HIGHEST: [u8; 16] = [0, 0, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3]
+priv const HIGHEST_ABOVE: [u8; 16] = [0, 4, 5, 5, 6, 6, 6, 6, 7, 7, 7, 7, 7, 7, 7, 7]
+/// Which of eight it is.
+priv const WHICH: [u16; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7]
+priv const WHICH_FEW: [u16; 16] = [0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3]
+/// The other half of each 16 bytes, the other quarter and the other eighth.
+priv const BY_FOURS: [u8; 32] = [
+    8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7,
+]
+priv const BY_TWOS: [u8; 32] = [
+    4, 5, 6, 7, 0, 1, 2, 3, 12, 13, 14, 15, 8, 9, 10, 11, 4, 5, 6, 7, 0, 1, 2, 3, 12, 13, 14, 15, 8, 9, 10, 11,
+]
+priv const BY_ONES: [u8; 32] = [
+    2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13, 2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13,
+]
+
+/// Makes the tokens of each piece, as [[walk]], choosing as `How` does.
+@inline(never)
+@overflow(wrap)
+fn walk_picking<How: Choosing>(
+    around: [u8], at: u64, size: u64, piece: u64, nears: [u8], mut marks: [u8], mut walked: [u32], mut counts: [u64; 16],
+    mut ends: [u64; 16],
+) {
+    if around.len() < AROUND || nears.len() < NEARS || marks.len() < MARKS || walked.len() < WALKED { return }
+    let pieces = std.num.min((size + piece - 1) / piece, PIECES)
+    let next: u64 = 4
+    let a = Walk.to(0, piece, size)
+    let b = Walk.to(1, piece, size)
+    let c = Walk.to(2, piece, size)
+    let d = Walk.to(3, piece, size)
+    // Whether each one goes over a piece that no other one does.
+    let is_own = [pieces > 0, pieces > 1, pieces > 2, pieces > 3]
+    let is_last = pieces < 4
+    loop {
+        if is_last {
+            // Those that have ended do the same as one that has not, again.
+            let all = [a, b, c, d]
+            let left: u64 = 4
+            for i in 0..4u64 {
+                if !is_own[i] { continue }
+                if all[i].at < all[i].end {
+                    left = i
+                } else {
+                    all[i].leave(mut counts, mut ends)
+                    is_own[i] = false
+                }
+            }
+            if left == 4 { break }
+            for i in 0..4u64 {
+                if !is_own[i] { all[i] = all[left] }
+            }
+            a = all[0]
+            b = all[1]
+            c = all[2]
+            d = all[3]
+        }
+        let seen = [a.see(marks[0..MARKS]), b.see(marks[0..MARKS]), c.see(marks[0..MARKS]), d.see(marks[0..MARKS])]
+        let picks = How.choose(around[0..AROUND], nears[0..NEARS], seen)
+        a.take(around[0..AROUND], at, seen[0], picks[0], mut marks[0..MARKS], mut walked[0..WALKED])
+        b.take(around[0..AROUND], at, seen[1], picks[1], mut marks[0..MARKS], mut walked[0..WALKED])
+        c.take(around[0..AROUND], at, seen[2], picks[2], mut marks[0..MARKS], mut walked[0..WALKED])
+        d.take(around[0..AROUND], at, seen[3], picks[3], mut marks[0..MARKS], mut walked[0..WALKED])
+        if is_last { continue }
+        is_last = a.at >= a.end && !a.is_moved(mut next, pieces, piece, size, mut counts, mut ends)
+            || b.at >= b.end && !b.is_moved(mut next, pieces, piece, size, mut counts, mut ends)
+            || c.at >= c.end && !c.is_moved(mut next, pieces, piece, size, mut counts, mut ends)
+            || d.at >= d.end && !d.is_moved(mut next, pieces, piece, size, mut counts, mut ends)
+    }
+}
+
+/// Where the next copy of a walk could be: the first place that has one, if the bits say that there is one near.
+@derive(Copy)
+priv struct Seen {
+    place: u64
+    bits: u64
+}
+
+/// The copy that a walk takes: how many places after the first one it starts, and how near it is.
+@derive(Copy)
+priv struct Pick {
+    starts: u64
+    near: u64
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn Walk.see(w: Walk, marks: [u8]) -> Seen {
+    let at = w.at & (PART - 1)
+    let bits = std.bytes.load_u64_le(marks, at >> 3) >> (at & 7)
+    Seen { place: at + bits.trailing_zeros(), bits }
+}
+
+/// How the copy of each walk is chosen.
+trait Choosing {
+    fn choose(around: [u8], nears: [u8], seen: [Seen; 4]) -> [Pick; 4]
+}
+
+/// Among those of eight places.
+@derive(Copy)
+struct OfEight {}
+
+impl Choosing for OfEight {
+    @inline(always)
+    @overflow(wrap)
+    fn choose(around: [u8], nears: [u8], seen: [Seen; 4]) -> [Pick; 4] {
+        let picks = [Pick { starts: 0, near: 0 }; 4]
+        // Two walks at a time.
+        for half in 0..2u64 {
+            let (one, two) = (seen[half * 2], seen[half * 2 + 1])
+            let same = quarters(std.simd.u64x4.from_array([
+                same_as(around, one, nears_from(nears, one, 0)), same_as(around, one, nears_from(nears, one, 8)),
+                same_as(around, two, nears_from(nears, two, 0)), same_as(around, two, nears_from(nears, two, 8)),
+            ]))
+            let first = std.simd.u16x16.to_array(std.simd.u16x16.load(nears, (one.place & (PART - 1)) * 2))
+            let second = std.simd.u16x16.to_array(std.simd.u16x16.load(nears, (two.place & (PART - 1)) * 2))
+            let near = std.simd.u16x16.from_array([
+                first[0], first[1], first[2], first[3], first[4], first[5], first[6], first[7],
+                second[0], second[1], second[2], second[3], second[4], second[5], second[6], second[7],
+            ])
+            let (from, end, is_there) = spans(true, same, std.simd.u16x16.from_array(UP_TO))
+            let farthest = most_of(end, swapped(end, BY_FOURS))
+            farthest = most_of(farthest, swapped(farthest, BY_TWOS))
+            farthest = most_of(farthest, swapped(farthest, BY_ONES))
+            // Which one it is, in the three bits below.
+            let best = cost_up_to(farthest, from, end, is_there, near) << all16(3) | std.simd.u16x16.from_array(WHICH)
+            best = least_of(best, swapped(best, BY_FOURS))
+            best = least_of(best, swapped(best, BY_TWOS))
+            best = least_of(best, swapped(best, BY_ONES))
+            let least = std.simd.u16x16.to_array(best)
+            let starts = std.simd.u16x16.to_array(from)
+            let (one_pick, two_pick) = ((least[0] & 7).to_u64(), (least[8] & 7).to_u64())
+            let one_near = std.bytes.load_u32_le(nears, ((one.place & (PART - 1)) + one_pick) * 2).to_u64()
+            let two_near = std.bytes.load_u32_le(nears, ((two.place & (PART - 1)) + two_pick) * 2).to_u64()
+            picks[half * 2] = Pick { starts: starts[one_pick].to_u64(), near: one_near & NEAREST.to_u64() }
+            picks[half * 2 + 1] = Pick { starts: starts[two_pick + 8].to_u64(), near: two_near & NEAREST.to_u64() }
+        }
+        picks
+    }
+}
+
+/// Among those of four.
+@derive(Copy)
+struct OfFour {}
+
+impl Choosing for OfFour {
+    @inline(always)
+    @overflow(wrap)
+    fn choose(around: [u8], nears: [u8], seen: [Seen; 4]) -> [Pick; 4] {
+        let near = [nears_from(nears, seen[0], 0), nears_from(nears, seen[1], 0), nears_from(nears, seen[2], 0), nears_from(nears, seen[3], 0)]
+        let same = quarters(std.simd.u64x4.from_array([
+            same_as(around, seen[0], near[0]), same_as(around, seen[1], near[1]), same_as(around, seen[2], near[2]), same_as(around, seen[3], near[3]),
+        ]))
+        let (from, end, is_there) = spans(false, same, std.simd.u16x16.from_array(UP_TO_FEW))
+        let farthest = most_of(end, swapped(end, BY_TWOS))
+        farthest = most_of(farthest, swapped(farthest, BY_ONES))
+        let costs = cost_up_to(farthest, from, end, is_there, quarters(std.simd.u64x4.from_array(near)))
+        let best = costs << all16(3) | std.simd.u16x16.from_array(WHICH_FEW)
+        best = least_of(best, swapped(best, BY_TWOS))
+        best = least_of(best, swapped(best, BY_ONES))
+        // In the two bits below of each 64, which one of the four it is.
+        let picks = std.simd.u64x4.to_array(whole(best))
+        let starts = std.simd.u64x4.to_array(whole(from))
+        [
+            pick_of(starts[0], near[0], picks[0]), pick_of(starts[1], near[1], picks[1]), pick_of(starts[2], near[2], picks[2]),
+            pick_of(starts[3], near[3], picks[3]),
+        ]
+    }
+}
+
+/// How near the copies of the first four places are, or those of the four after them if `more` is 8.
+@inline(always)
+@overflow(wrap)
+priv fn nears_from(nears: [u8], seen: Seen, more: u64) -> u64 { std.bytes.load_u64_le(nears, (seen.place & (PART - 1)) * 2 + more) }
+
+/// The one of four that `pick` says.
+@inline(always)
+@overflow(wrap)
+priv fn pick_of(starts: u64, nears: u64, pick: u64) -> Pick {
+    let shift = (pick & 3) * 16
+    Pick { starts: starts >> shift & 7, near: nears >> shift & NEAREST.to_u64() }
+}
+
+/// Which bytes from the one before the first place on are those of the four copies that are so near: 16 bits each.
+@inline(always)
+@overflow(wrap)
+priv fn same_as(around: [u8], seen: Seen, near: u64) -> u64 {
+    // After the end of the part, whatever.
+    let first = seen.place & (PART - 1)
+    let known = around[BEFORE - WINDOW - 1 + first..BEFORE + 15 + first]
+    let own = twice(std.simd.u8x16.load(known, WINDOW))
+    // Four at a time: one by one they are put in a vector, only to be taken out of it.
+    let far = NEAREST.to_u64()
+    let one = both_of(std.simd.u8x16.load(known, near & far), std.simd.u8x16.load(known, near >> 16 & far))
+    let other = both_of(std.simd.u8x16.load(known, near >> 32 & far), std.simd.u8x16.load(known, near >> 48 & far))
+    (own == one).bitmask().to_u64() | (own == other).bitmask().to_u64() << 32
+}
+
+/// Where the copies start and where they end, counted from the first place, and in which ones there is one. `up_to` has the bits up to the
+/// place of each one, in those of `same`, whose first one is that of the place before the first one.
+@inline(always)
+@overflow(wrap)
+priv fn spans(has_many: bool, same: simd<u16, 16>, up_to: simd<u16, 16>) -> (simd<u16, 16>, simd<u16, 16>, simd<u16, 16>) {
+    let top = all16(0x8000)
+    // The first bit after that of the place that is 0 is where the copy ends, and the last one before it, where it starts.
+    let on = same | up_to
+    let end = look_up(twice(std.simd.u8x16.from_array(LOGS)), (~on & (on + all16(1))) * all16(0x135e) >> all16(12) | top)
+    let off = ~same & up_to
+    let from = look_up(twice(std.simd.u8x16.from_array(HIGHEST)), if has_many { off & all16(15) } else { off } | top)
+    if has_many { from = most_of(from, look_up(twice(std.simd.u8x16.from_array(HIGHEST_ABOVE)), off >> all16(4) | top)) }
+    // Where there is none, the farthest one is there: it hardly ever has bytes that are the same.
+    let is_there = all16(0) - (from + all16(4) - end >> all16(15))
+    (from, end & is_there, is_there)
+}
+
+/// What it takes to get to the farthest place with each one.
+@inline(always)
+@overflow(wrap)
+priv fn cost_up_to(
+    farthest: simd<u16, 16>, from: simd<u16, 16>, end: simd<u16, 16>, is_there: simd<u16, 16>, near: simd<u16, 16>,
+) -> simd<u16, 16> {
+    // Less for a distance under 2048, and for one under 256.
+    let (is_near, is_nearer) = (all16(WINDOW.to_u16() - 2049) - near >> all16(15), all16(WINDOW.to_u16() - 257) - near >> all16(15))
+    let far = all16(12) - is_near * all16(3) - is_nearer * all16(4)
+    let rest = least_of((farthest - end) * all16(FOR_A_BYTE), all16(FOR_THE_REST))
+    from * all16(FOR_A_BYTE) + far + rest | ~is_there & all16(512)
+}
+
+/// 16 of 16 bits as four of 64.
+@inline(always)
+priv fn whole(x: simd<u16, 16>) -> simd<u64, 4> {
+    let bytes = [0u8; 32]
+    std.simd.u16x16.store(x, mut bytes, 0)
+    std.simd.u64x4.load(bytes, 0)
+}
+
+@inline(always)
+priv fn swapped(x: simd<u16, 16>, how: [u8; 32]) -> simd<u16, 16> {
+    let bytes = [0u8; 32]
+    std.simd.u16x16.store(x, mut bytes, 0)
+    let all = std.simd.u8x32.swizzle(std.simd.u8x32.load(bytes, 0), std.simd.u8x32.from_array(how))
+    std.simd.u16x16.load(std.simd.u8x32.to_array(all), 0)
+}
+
+/// Goes to the end of that copy, or some literals on if there is none near. There are `start` bytes before the part.
+@inline(always)
+@overflow(wrap)
+priv fn Walk.take(mut w: Walk, around: [u8], start: u64, seen: Seen, pick: Pick, mut marks: [u8], mut walked: [u32]) {
+    let at = w.at & (PART - 1)
+    let first = seen.place
+    let near = pick.near
+    // There is nothing before the start of the input.
+    let from = std.num.max((WINDOW - near).saturating_sub(start + first), pick.starts)
+    let place = first + from
+    let spot = BEFORE + (place & (PART - 1))
+    // As many as nearly all of them have, whatever is known: what would be guessed wrong waits for all of this.
+    let same = std.simd.u8x32.load(around, spot) == std.simd.u8x32.load(around, spot - WINDOW + near)
+    let length = (~same.bitmask()).trailing_zeros().to_u64()
+    if length - 4 > 27 || place >= w.end || seen.bits == 0 {
+        if place >= w.end || seen.bits == 0 {
+            let end = std.num.min(w.end, at + 56)
+            w.made = spell_bytes(around, at, end - at, mut walked, w.made)
+            w.at = end
+            return
+        }
+        if length < 4 {
+            marks[first >> 3] = marks[first >> 3] & ~(1u64 << (first & 7)).to_u8()
+            return
+        }
+        length = same_bytes(around, spot, WINDOW - near, 32)
+    }
+    let made = spell_bytes(around, at, place - at, mut walked, w.made)
+    walked[made & (ROOM - 1)] = copy_token(length.to_u32(), NEAREST - near.to_u32())
+    w.made = made + 1
+    w.at = place + length
+}

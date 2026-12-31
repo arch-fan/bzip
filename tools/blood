@@ -1,0 +1,22 @@
+#!/bin/sh
+# blood with zig as its C compiler, so that nothing comes from the system. Use it instead of `blood`.
+# Blood refuses to keep its cache inside a checkout, so that goes where Blood wants it: `~/.cache/blood`, or
+# BLOOD_CACHE_DIR. The rest is kept under target/.
+set -eu
+root=$(cd "$(dirname "$0")/.." && pwd)
+export BLOOD_CACHE_DIR="${BLOOD_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/blood}"
+# For zig, which has its cache here.
+export XDG_CACHE_HOME="$root/target/blood/cache"
+export BLOOD_CC="$root/tools/blood-cc" BLOOD_LLVM_BIN="$root/tools" BLOOD_MUSL_SYSROOT="$root/target/blood/musl"
+export BLOOD_TOOLCHAIN_AUTO=0
+# zig cc never reads the files with clang's default options. Without this, Blood asks for them in a way that zig refuses,
+# and then doesn't use its caches.
+export CLANG_NO_DEFAULT_CONFIG=1
+# Before its first link for a target, zig compiles its own libc and runtime, which takes a minute. A worktree
+# uses those of the main checkout, also in target/: zig locks what it writes there. Its own objects stay here.
+if [ -f "$root/.git" ] && common=$(git -C "$root" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) && [ "${common##*/}" = .git ]; then
+  export ZIG_GLOBAL_CACHE_DIR="${common%/.git}/target/blood/cache/zig" ZIG_LOCAL_CACHE_DIR="$XDG_CACHE_HOME/zig"
+fi
+mkdir -p "$XDG_CACHE_HOME"
+"$root/tools/musl-sysroot" "$BLOOD_MUSL_SYSROOT"
+exec blood "$@"

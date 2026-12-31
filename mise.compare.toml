@@ -1,0 +1,13 @@
+# What it takes to build the libraries that this one is compared with, besides what is in mise.toml: only `tools/compare-build` asks for it, with
+# MISE_ENV=compare. mise.compare.lock holds the download URL and checksum of each tool.
+
+[tools]
+# klauspost/compress and Go's own gzip.
+go = "1.27.5"
+# zlib-rs.
+"conda:rust" = "1.101.0"
+# zlib-ng.
+cmake = "4.5.2"
+ninja = "1.13.2"
+# The assembly of ISA-L.
+"conda:nasm" = "2.16.03"

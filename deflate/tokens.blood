@@ -1,0 +1,260 @@
+/// What a block has: literals and copies, first as tokens and then as bits.
+///
+/// How a token is and how it is looked up to write it are from Blood's standard library: see LICENSE.std.
+namespace bzip.deflate
+
+/// A token is one of these, in 32 bits:
+///
+/// - a literal: its byte;
+/// - two literals: the first one, the bit 23, and the second one from bit 24 on;
+/// - a copy: 253 plus its length; the 14 lowest bits of its distance minus 1 from bit 9 on; and 1 plus the symbol of its distance from bit
+///   24 on.
+///
+/// So the 9 bits below say the first symbol, and the 9 above, the second one, if there is.
+const PAIR: u32 = 1 << 23
+const COPY: u32 = 253
+
+/// The shortest copy and the longest one.
+const SHORTEST: u64 = 3
+const LONGEST: u64 = 258
+/// The farthest copy.
+const WINDOW: u64 = 32768
+
+/// The symbol of each length, without the 257 before.
+const LENGTH_SYMBOL: [u8; 512] = length_symbols()
+
+priv fn length_symbols() -> [u8; 512] {
+    let all = [0u8; 512]
+    for symbol in 0..29u64 {
+        let from = bzip.inflate.LENGTH_BASE[symbol].to_u64()
+        for length in from..from + (1u64 << bzip.inflate.LENGTH_EXTRA[symbol].to_u64()) { all[length] = symbol.to_u8() }
+    }
+    all[LONGEST] = 28
+    all
+}
+
+/// What the token of each distance minus 1 has besides it: its symbol, and the bit 23 if it is to be taken from it. The distances below 256
+/// are as they are; the rest, 256 plus them without their 7 lowest bits.
+priv const FAR_PART: [u32; 512] = far_parts()
+
+priv fn far_parts() -> [u32; 512] {
+    let all = [0u32; 512]
+    for symbol in 0..30u64 {
+        let from = bzip.inflate.FAR_BASE[symbol].to_u64() - 1
+        let part = (symbol.to_u32() + 1) << 24 | if from >= 16384 { PAIR } else { 0 }
+        for far in from..from + (1u64 << bzip.inflate.FAR_EXTRA[symbol].to_u64()) {
+            if far < 256 { all[far] = part } else { all[256 + (far >> 7)] = part }
+        }
+    }
+    all
+}
+
+/// The token of a copy, whose distance is `back + 1`.
+@inline(always)
+@overflow(wrap)
+fn copy_token(length: u32, back: u32) -> u32 {
+    let at = if back < 256 { back } else { 256 + (back >> 7) }
+    (COPY + length + (back << 9)) ^ FAR_PART[(at & 511).to_u64()]
+}
+
+/// How many bytes a token is, if it is not two literals.
+@inline(always)
+@overflow(wrap)
+fn length_of(token: u32) -> u64 {
+    let low = (token & 511).to_u64()
+    if low < 256 { 1 } else { low - 253 }
+}
+
+/// Takes `over` bytes from the end of the last tokens, which go on after the end of the input. That is `left` bytes after the start of the
+/// part. Returns how many tokens there are.
+@overflow(wrap)
+fn cut(around: [u8], left: u64, over: u64, mut tokens: [u32], made: u64) -> u64 {
+    let (rest, count) = (over, made)
+    loop {
+        let last = tokens[count - 1]
+        let length = if last & PAIR != 0 { 2 } else { length_of(last) }
+        if length > rest {
+            length -= rest
+            if length >= SHORTEST {
+                tokens[count - 1] = last - rest.to_u32()
+                return count
+            }
+            for i in 0..length { tokens[count - 1 + i] = around[BEFORE + left - length + i].to_u32() }
+            return count - 1 + length
+        }
+        // One that ends just there needs nothing else.
+        rest -= length
+        count -= 1
+        if rest == 0 { return count }
+    }
+}
+
+/// How many times each half of a token comes up.
+struct Halves {
+    first: [u32; 512]
+    /// The tokens take turns: that of all the literals is the same one, and each time would wait for the one before.
+    second: [u32; 512]
+    other_second: [u32; 512]
+}
+
+fn Halves.new() -> Halves { Halves { first: [0; 512], second: [0; 512], other_second: [0; 512] } }
+
+@overflow(wrap)
+fn Halves.count(mut h: Halves, tokens: [u32]) {
+    let i: u64 = 0
+    while i + 2 <= tokens.len() {
+        let (a, b) = (tokens[i], tokens[i + 1])
+        h.first[(a & 511).to_u64()] += 1
+        h.second[(a >> 23).to_u64()] += 1
+        h.first[(b & 511).to_u64()] += 1
+        h.other_second[(b >> 23).to_u64()] += 1
+        i += 2
+    }
+    if i < tokens.len() {
+        h.first[(tokens[i] & 511).to_u64()] += 1
+        h.second[(tokens[i] >> 23).to_u64()] += 1
+    }
+}
+
+/// How many times each symbol comes up.
+@overflow(wrap)
+fn Halves.symbols(h: Halves) -> [u32; 320] {
+    let all = [0u32; 320]
+    let second = h.second
+    for i in 0..512u64 { second[i] += h.other_second[i] }
+    for i in 0..256u64 { all[i] = h.first[i] + second[i * 2 + 1] }
+    for symbol in 0..29u64 {
+        let from = 253 + bzip.inflate.LENGTH_BASE[symbol].to_u64()
+        // Of the last but one, 258 is not: it is the last one.
+        let n = (1u64 << bzip.inflate.LENGTH_EXTRA[symbol].to_u64()) - if symbol == 27 { 1 } else { 0 }
+        let sum: u32 = 0
+        for i in 0..n { sum += h.first[(from + i) & 511] }
+        all[END + 1 + symbol] = sum
+    }
+    for i in 0..30u64 { all[FAR + i] = second[i * 2 + 2] }
+    all
+}
+
+/// How many bytes the tokens are, without the 32 bits above.
+@overflow(wrap)
+fn Halves.bytes(h: Halves) -> u32 {
+    let sum: u32 = 0
+    for i in 0..256u64 { sum += h.first[i] + h.second[i * 2 + 1] + h.other_second[i * 2 + 1] }
+    for i in SHORTEST..LONGEST + 1 { sum += h.first[253 + i] * i.to_u32() }
+    sum
+}
+
+/// What to write for each half of a token.
+struct Spelling {
+    /// For the first one, its bits, those extra of the length included, and how many.
+    first: [u64; 512]
+    first_bits: [u8; 512]
+    /// For the second one, the token without its 9 lowest bits times one number, minus another one: with a copy that leaves the
+    /// word of the distance, and its extra bits after it.
+    times: [u32; 512]
+    less: [u32; 512]
+    second_bits: [u64; 512]
+    /// The end of the block.
+    end: u64
+    end_bits: u64
+}
+
+fn Spelling.new() -> Spelling {
+    Spelling { first: [0; 512], first_bits: [0; 512], times: [0; 512], less: [0; 512], second_bits: [0; 512], end: 0, end_bits: 0 }
+}
+
+/// Sets what is written for the symbols that there are in these codes. The rest stay as they were.
+@inline(never)
+fn Spelling.fill(mut s: Spelling, c: Codes) {
+    for x in c.near.there[0..c.near.some] {
+        let symbol = std.num.min((x & 511).to_u64(), 285)
+        s.set_near(symbol, c.lengths[symbol], c.words[symbol])
+    }
+    for x in c.far.there[0..c.far.some] {
+        let symbol = std.num.min((x & 511).to_u64(), 29)
+        s.set_far(symbol, c.lengths[FAR + symbol], c.words[FAR + symbol])
+    }
+    s.end = c.words[END].to_u64()
+    s.end_bits = c.lengths[END].to_u64()
+}
+
+/// Sets how a literal or a length is written.
+@inline(always)
+@overflow(wrap)
+fn Spelling.set_near(mut s: Spelling, symbol: u64, bits: u8, word: u16) {
+    if symbol < 256 {
+        s.first[symbol] = word.to_u64()
+        s.first_bits[symbol] = bits
+        s.less[symbol * 2 + 1] = 0 - word.to_u32()
+        s.second_bits[symbol * 2 + 1] = bits.to_u64()
+    } else if symbol > END {
+        let i = symbol - END - 1
+        let from = 253 + bzip.inflate.LENGTH_BASE[i].to_u64()
+        // Of the last but one, 258 is not: it is the last one.
+        let n = (1u64 << EXTRA[symbol].to_u64()) - if i == 27 { 1 } else { 0 }
+        for extra in 0..n {
+            s.first[(from + extra) & 511] = word.to_u64() | extra << bits.to_u64()
+            s.first_bits[(from + extra) & 511] = bits + EXTRA[symbol]
+        }
+    }
+}
+
+/// Sets how a distance is written.
+@inline(always)
+@overflow(wrap)
+fn Spelling.set_far(mut s: Spelling, symbol: u64, bits: u8, word: u16) {
+    let times = 1u32 << bits.to_u32()
+    let before = (bzip.inflate.FAR_BASE[symbol].to_u32() - 1 & 16383) + (symbol.to_u32() + 1) * 32768
+    let at = symbol * 2 + 2
+    s.times[at] = times
+    s.less[at] = before * times - word.to_u32()
+    s.second_bits[at] = (bits + EXTRA[FAR + symbol]).to_u64()
+}
+
+/// Writes `tokens`, and the end of the block.
+@inline(never)
+@overflow(wrap)
+fn Spelling.write(s: Spelling, tokens: [u32], mut w: Writer, mut dst: [u8]) {
+    let waiting = w.waiting
+    let count = w.count
+    let at = w.at
+    let i: u64 = 0
+    // Two at a time: they take less than 64 bits nearly always.
+    while i + 2 <= tokens.len() {
+        let (a, a_bits) = s.spell(tokens[i])
+        let (b, b_bits) = s.spell(tokens[i + 1])
+        i += 2
+        waiting |= a << count
+        count += a_bits
+        if count + b_bits > 63 {
+            std.bytes.store_u64_le_slice(mut dst, at, waiting)
+            at += count >> 3
+            waiting >>= count & 56
+            count &= 7
+        }
+        waiting |= b << count
+        count += b_bits
+        std.bytes.store_u64_le_slice(mut dst, at, waiting)
+        at += count >> 3
+        waiting >>= count & 56
+        count &= 7
+    }
+    w.waiting = waiting
+    w.count = count
+    w.at = at
+    if i < tokens.len() {
+        let (a, a_bits) = s.spell(tokens[i])
+        w.put(mut dst, a, a_bits)
+    }
+    w.put(mut dst, s.end, s.end_bits)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn Spelling.spell(s: Spelling, token: u32) -> (u64, u64) {
+    let low = (token & 511).to_u64()
+    let high = (token >> 23).to_u64()
+    let first_bits = s.first_bits[low].to_u64()
+    let second = (token >> 9) * s.times[high] - s.less[high]
+    (s.first[low] | second.to_u64() << first_bits, first_bits + s.second_bits[high])
+}

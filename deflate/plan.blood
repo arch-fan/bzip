@@ -1,0 +1,1479 @@
+/// The search of the middle levels: the cheapest way through each part.
+///
+/// Each place has one copy to take: the longest of those that the tables know and the one of the next place, which can start
+/// here too. From the end back, what is left takes from each place on is the least of three: a byte, that copy, and that copy
+/// one byte shorter. What each thing takes is what it took of late.
+///
+/// Each place waits for the next one, so one after another they go slowly. The part is cut in 16, and each step does one place
+/// of each piece at once: the last one of all of them, then the one before. What comes after a piece is not known by then, but
+/// it is supposed, and only the last copies of the piece could be others.
+namespace bzip.deflate
+
+/// How many pieces there are.
+priv const PIECES_OF_PART: u64 = 16
+/// The most places in a piece.
+priv const LONG_PIECE: u64 = 1024
+/// The most places after each piece that are planned with it.
+priv const MOST_OVERLAP: u64 = 64
+/// One place more is looked at if the last one adds a byte for each so many copies, and one less if it adds less than one for each so many.
+priv const WORTH: u32 = 45
+priv const NOT_WORTH: u32 = 60
+/// Every how many parts it is doubted that copies take so much.
+priv const DOUBT: u64 = 16
+/// How many rows of the first part are looked at to guess what things take.
+priv const GUESSED: u64 = 32
+/// How many rows are done at a time, for what is known of them to be near.
+priv const ROWS: u64 = 64
+
+/// Which copies are looked for at each place.
+@derive(Copy, Eq)
+priv enum Search {
+    /// The last one with the same bytes: five, or three where bytes take much.
+    One
+    /// The last one with the same six bytes or, if there is none, with the same four: or five and three.
+    Two
+    /// The last one with the same six bytes and the last one with the same four, and three where bytes take much.
+    Each
+    /// The last one with the same seven bytes and the last one with the same five or, if there is none, four, and three where bytes take
+    /// much.
+    All
+}
+
+/// What a level does.
+@derive(Copy)
+priv struct Effort {
+    search: Search
+    /// How many bits the slots of the tables have.
+    bits: u64
+    /// How many of the last places with the same bytes of the long key are looked at, at the most, and in a part that repeats itself for long.
+    depth: u64
+    long_depth: u64
+    /// Whether with two keys the long one goes in the table from each place, and not only from the even ones.
+    is_whole: bool
+    /// How many places after each piece are planned with it, for those of the piece not to be planned from a guess.
+    overlap: u64
+    /// Whether less is looked at of each copy, and all bytes take the same.
+    is_rough: bool
+    /// How many bytes the tokens of a part have to have, one with another, for the next one to be searched as those that repeat themselves.
+    few_tokens: u64
+}
+
+/// Up to what size an input is small: what is looked for in it takes more than what it saves.
+priv const SMALL: u64 = 16384
+
+priv fn effort_of(level: u8, size: u64) -> Effort {
+    let is_small = size <= SMALL
+    match level {
+        x if x <= 5 => Effort {
+            search: .One, bits: 15, depth: 1, long_depth: 1, is_whole: false, overlap: 0, is_rough: true, few_tokens: 10,
+        }
+        6 => Effort {
+            search: .One, bits: 18, depth: 1, long_depth: 1, is_whole: false, overlap: 4, is_rough: false, few_tokens: 10,
+        }
+        7 => Effort {
+            search: .Two, bits: 17, depth: 1, long_depth: 1, is_whole: false, overlap: 0, is_rough: false, few_tokens: 9,
+        }
+        8 => Effort {
+            search: .Two, bits: 17, depth: 1, long_depth: 1, is_whole: !is_small, overlap: 0, is_rough: false, few_tokens: 12,
+        }
+        9 => Effort {
+            search: .Each, bits: 17, depth: 1, long_depth: 8, is_whole: true, overlap: if is_small { 8 } else { 16 }, is_rough: false,
+            few_tokens: 9,
+        }
+        _ => Effort {
+            search: if is_small { .Each } else { .All }, bits: 17, depth: 12, long_depth: 16, is_whole: true,
+            overlap: if is_small { 16 } else { 24 }, is_rough: false, few_tokens: 12,
+        }
+    }
+}
+
+/// Whether more than one copy is looked at for each place.
+@inline(always)
+priv fn Effort.has_many(e: Effort) -> bool { e.search == .Each || e.search == .All }
+
+/// How many bits the slots of the tables of four and of five bytes have at the most, if there are both. With one more, all that the level
+/// uses does not fit in the memory of the small cores.
+priv const SHORT_BITS: u64 = 16
+
+struct Plan {
+    effort: Effort
+    /// The table of the search with two keys and one copy for each place. Only 2^`bits` entries are used, and as many of that of the long key.
+    table: Vec<u32>
+    bits: u64
+    /// The same of those of the other keys, but for that of three bytes.
+    short_bits: u64
+    /// How long the input is, as far as it is known.
+    size: u64
+    /// With more than one copy for each place, the tables of each key: of 3 bytes, once it is needed, of 5, and of 4 and the long one. With
+    /// only one key, its table is the first one of the last two.
+    threes: Vec<u32>
+    threes_bits: u64
+    fives: Vec<u32>
+    lasts: [Vec<u16>; 2]
+    /// For each place of the part, how near the copies are: the size of the window minus the distance. Those of the search with one, and
+    /// those of each one of the others.
+    nears: Vec<u16>
+    /// When it is rough, which bytes around each place are those of its copy.
+    sames: Vec<u16>
+    tinies: Vec<u16>
+    shorts: Vec<u16>
+    longs: Vec<u16>
+    /// How long the ones of the second are, up to 8.
+    short_numbers: Vec<u16>
+    /// What place was the last one with the same bytes of the long key, for each one of the window: the 16 bits below.
+    links: Vec<u16>
+    /// Empty until they are needed.
+    rows: Vec<Rows>
+    skips: Vec<Skip>
+    /// Whether the last part had few tokens, and long.
+    is_long: bool
+    /// How many of the last places with the same bytes are looked at in the next part.
+    depth: u64
+    prices: Prices
+    /// How many times each symbol came up, the last ones more than the ones before.
+    lately: Lately
+}
+
+/// What is known of some places, in rows of 16: the same place of each piece. In a row the first eight pieces are in the even lanes and
+/// the rest in the odd ones, for two rows of 32 bits to be put together or taken apart with only shifts.
+@align(64)
+struct Rows {
+    /// By the piece, which bytes from [[KNOWN_BEFORE]] before the place to 23 after it are those of its copy.
+    sames: [u32; 1024]
+    /// The same by the lane, for only [[FEW_BEFORE]] before and [[FEW_LENGTH]] from the place on.
+    few_sames: [u16; 1024]
+    /// How near the copy is: the size of the window minus its distance.
+    nears: [u16; 1024]
+    /// Of the other copy, which is short, what `short_numbers` of [[Plan]] has.
+    short_numbers: [u16; 1024]
+    short_nears: [u16; 1024]
+    /// How near the copies of three bytes are, or 0.
+    tiny_nears: [u16; 1024]
+    /// What each place would be, for [[Lately.guess]].
+    guesses: [u16; 1040]
+    /// What was left from the two rows after the last one on.
+    costs_after: [u16; 16]
+    costs_after_that: [u16; 16]
+    /// What the byte takes and, from bit 8 on, the byte.
+    bytes: [u16; 1024]
+    /// For all the places of the part, in rows, how near the copy to take is, and how long: 0 and 0 for a byte.
+    steps: [u16; 16384]
+    step_lengths: [u16; 16384]
+    /// Two numbers of 16 bits for each place, as [[store_costs]] leaves them: what is left takes from the place before on, and from this one on.
+    costs: [u8; 120064]
+    /// The same costs, a row after another.
+    whole_costs: [u16; 16384]
+    /// The copies of the last row, and how near they are. Of each one, how many bytes before are the same too and, from bit [[LONG]] on,
+    /// its length: so the greatest one is the best. And what is left takes from the row on.
+    copies: [u16; 16]
+    copy_nears: [u16; 16]
+    copy_fars: [u16; 16]
+    cost: [u16; 16]
+    /// Where the costs after the copies of the last row are.
+    ends: [u8; 128]
+    /// The steps of each piece from its start on.
+    walked: [u32; 16384]
+    /// Always 0, which is not known when this is compiled.
+    zero: [u16; 16]
+    /// How many of the last places of each piece in the next rows are in a copy that is known.
+    covered: [u32; 16]
+    /// How many copies were looked for deeper in the part, and how many bytes the last place that was looked at added to them.
+    tried: u32
+    won: u32
+    /// How far on in `costs` the first place is, for the last one to be always at [[END_ROW]].
+    shift: u64
+    /// What going past the end saves for each byte.
+    past: u32
+}
+
+fn Rows.new() -> Rows {
+    Rows {
+        sames: [0; 1024], few_sames: [0; 1024], nears: [0; 1024], short_numbers: [0; 1024], guesses: [0; 1040], short_nears: [0; 1024],
+        tiny_nears: [0; 1024], costs_after: [0; 16], costs_after_that: [0; 16], bytes: [0; 1024],
+        steps: [0; 16384], step_lengths: [0; 16384], costs: [0; 120064], whole_costs: [0; 16384], copies: [0; 16], copy_nears: [0; 16],
+        copy_fars: [0; 16],
+        cost: [0; 16], ends: [0; 128], walked: [0; 16384], zero: [0; 16], covered: [0; 16], tried: 0, won: 0, shift: 0, past: 0,
+    }
+}
+
+/// In which lane of a row a piece is.
+@inline(always)
+@overflow(wrap)
+priv fn lane_of(piece: u64) -> u64 { if piece < 8 { piece * 2 } else { piece * 2 - 15 } }
+
+/// Where the length is in the number of a copy.
+priv const LONG: u16 = 7
+/// How many bytes before a place are looked at first.
+priv const KNOWN_BEFORE: u64 = 8
+/// The most bytes from a place on that are counted at first.
+priv const KNOWN_LENGTH: u64 = 15
+/// The same for a rough plan.
+priv const FEW_BEFORE: u64 = 4
+priv const FEW_LENGTH: u64 = 12
+/// What has to be left in the count of the bytes before a copy when nobody has looked at more of them.
+priv const UNKNOWN: u16 = 64
+
+/// In what parts of a bit things are measured. With more, what a piece takes would not fit in 16 bits.
+priv const BIT: u32 = 8
+
+/// What each thing takes, in parts of a bit.
+struct Prices {
+    /// What the byte takes and, from bit 8 on, the byte itself.
+    bytes: [u16; 256]
+    /// What a byte takes, one with another.
+    byte: u16
+    /// By the length, up to 15.
+    lengths: [u8; 16]
+    /// From the length 16 on, those that have 31 or more all in the last one: symbols have lengths of their own.
+    longs: [u8; 16]
+    /// By what [[symbol_of]] says, the first 16 and the rest: each symbol has its own, since in an image those of one row before are
+    /// nearly all, and those next to it none.
+    fars: [u8; 16]
+    farther: [u8; 16]
+    /// The same said more roughly, to look only once: the lengths from 15 on are all in the last one, and the distances are by how many bits
+    /// they have, minus 1.
+    rough_lengths: [u8; 16]
+    rough_fars: [u8; 16]
+    /// Those of the lengths, and of the ones that are one shorter: from 1 on, and from 16 on.
+    less: [u8; 16]
+    longs_less: [u8; 16]
+    /// Those of each length up to 7, 16 times.
+    of_length: [u16; 128]
+}
+
+/// What takes a copy that can't be: more than two bytes.
+priv const NEVER: u8 = 255
+/// The least and the most that a word takes.
+priv const LEAST: u32 = BIT
+priv const MOST_BITS: u32 = 13 * BIT
+
+fn Plan.new() -> Plan {
+    Plan {
+        effort: effort_of(0, 0), table: [], bits: 1, short_bits: 1, size: 0, nears: [], sames: [], threes: [], threes_bits: 0, fives: [], lasts: [[], []],
+        tinies: [], shorts: [],
+        longs: [], short_numbers: [], links: [], rows: [], skips: [], is_long: false, depth: 1, prices: Prices.new(),
+        lately: Lately.new([]),
+    }
+}
+
+fn Prices.new() -> Prices {
+    Prices {
+        bytes: [0; 256], byte: 0, lengths: [0; 16], longs: [0; 16], fars: [0; 16], farther: [0; 16], rough_lengths: [0; 16],
+        rough_fars: [0; 16], less: [0; 16], longs_less: [0; 16], of_length: [0; 128],
+    }
+}
+
+/// Forgets what it had, for an input of `size` bytes that starts with `start`.
+@overflow(wrap)
+fn Plan.restart(mut p: Plan, level: u8, size: u64, start: [u8]) {
+    p.effort = effort_of(level, size)
+    p.size = size
+    p.bits = bits_for(size, p.effort.bits)
+    p.short_bits = if p.effort.search == .All { SHORT_BITS } else { p.bits }
+    p.threes_bits = 0
+    if p.effort.search == .Two { clear(mut p.table, p.bits) } else { clear_last(mut p.lasts[0], p.short_bits) }
+    if p.effort.has_many() { clear_last(mut p.lasts[1], p.bits) }
+    if p.effort.search == .All { clear(mut p.fives, p.short_bits) }
+    if p.rows.is_empty() { p.make_rows() }
+    if !p.effort.has_many() && p.nears.is_empty() { p.nears = Vec.filled(PART + PADDING, 0) }
+    if p.effort.is_rough && p.sames.is_empty() { p.sames = Vec.filled(PART + PADDING, 0) }
+    if p.effort.has_many() && p.longs.is_empty() {
+        p.longs = Vec.filled(PART + PADDING, 0)
+        p.shorts = Vec.filled(PART + PADDING, 0)
+        p.tinies = Vec.filled(PART + PADDING, 0)
+        p.short_numbers = Vec.filled(PART + PADDING, 0)
+        p.links = Vec.filled(WINDOW, 0)
+    }
+    p.is_long = false
+    // A small input ends before there is time to find out.
+    p.depth = if size <= SMALL { p.effort.depth } else { std.num.min(p.effort.depth, 4) }
+    p.lately = Lately.new(start)
+}
+
+/// Makes what the plans need. It is apart because all this is in the frame of the function that makes it before it goes to its place, half a
+/// MiB, and a function touches all the pages of its frame each time that it is called, whatever it does.
+@inline(never)
+priv fn Plan.make_rows(mut p: Plan) {
+    p.rows.push(Rows.new())
+    p.skips.push(Skip.new())
+}
+
+/// Appends to `tokens` those of a part, as [[Fast.part]].
+fn Plan.part(mut p: Plan, around: [u8], at: u64, size: u64, left: u64, done: u64, mut tokens: [u32], made: u64) -> (u64, u64) {
+    let effort = p.effort
+    let has_short = effort.has_many()
+    if !p.is_long {
+        p.prices.set(p.lately.counts)
+        p.lately.set_key()
+    }
+    p.find(around, at, size)
+    if p.is_long {
+        p.skips[0].set(p.lately)
+        if has_short {
+            p.skips[0].plan_all(around, at, size, p.shorts, p.longs, p.links, effort.long_depth)
+        } else {
+            p.skips[0].plan(around, at, size, p.nears)
+        }
+        let (end, last) = p.skips[0].follow(size, done, mut tokens, made)
+        p.is_long = (last - made) * effort.few_tokens < size
+        if end > left { return (left - size, cut(around, left, end - left, mut tokens, last)) }
+        return (end - size, last)
+    }
+    // Small ones have small pieces.
+    let piece = std.num.max((size + 127) / 128 * 8, 32)
+    let end = piece * PIECES_OF_PART + effort.overlap
+    if has_short {
+        for i in size..end {
+            p.longs[i] = NEAREST.to_u16()
+            p.shorts[i] = NEAREST.to_u16()
+            p.tinies[i] = 0
+        }
+    } else {
+        for i in size..end { p.nears[i] = NEAREST.to_u16() }
+    }
+    let (past, last) = p.plan(at == 0, around, at, size, left, done, piece, mut tokens, made)
+    if at % (DOUBT * PART) == PART {
+        if p.lately.doubt() is .Some(other) {
+            let (new_past, new_last) = p.plan_again(move other, around, at, size, left, done, piece, mut tokens, made, past, last)
+            past = new_past
+            last = new_last
+        }
+    }
+    p.is_long = (last - made) * effort.few_tokens < size
+    (past, last)
+}
+
+/// Plans the part again as if `other` was what there had been, and leaves that if it is better than the plan that ends at `last`.
+priv fn Plan.plan_again(
+    mut p: Plan, move other: Lately, around: [u8], at: u64, size: u64, left: u64, done: u64, piece: u64, mut tokens: [u32], made: u64,
+    past: u64, last: u64,
+) -> (u64, u64) {
+    let before: Vec<u32> = Vec.filled(last - made, 0)
+    let _ = std.slice.copy_from(mut before, tokens[made..last])
+    let old = std.mem.replace(mut p.lately, move other)
+    if old.key != 3 {
+        if p.effort.has_many() {
+            p.find_threes(around, at, size)
+        } else {
+            p.find(around, at, size)
+            for i in size..piece * PIECES_OF_PART { p.nears[i] = NEAREST.to_u16() }
+        }
+    }
+    p.prices.set(p.lately.counts)
+    let (new_past, new_last) = p.plan(false, around, at, size, left, done, piece, mut tokens, made)
+    let counts = counts_of(tokens[made..new_last])
+    if cost_of(counts, 0.0) * (size + past) < cost_of(counts_of(before), 0.0) * (size + new_past) {
+        // As if it had been so for long.
+        for i in 0..SYMBOLS { p.lately.counts[i] = 64 * counts[i] + 4 }
+        return (new_past, new_last)
+    }
+    p.lately = move old
+    let _ = std.slice.copy_from(mut tokens[made..last], before)
+    (past, last)
+}
+
+/// How many times each symbol comes up in those tokens.
+priv fn counts_of(tokens: [u32]) -> [u32; 320] {
+    let halves = Halves.new()
+    halves.count(tokens)
+    halves.symbols()
+}
+
+/// Plans the part with the prices there are. If it `is_new`, they are guessed first from what the last rows have.
+priv fn Plan.plan(
+    mut p: Plan, is_new: bool, around: [u8], at: u64, size: u64, left: u64, done: u64, piece: u64, mut tokens: [u32], made: u64,
+) -> (u64, u64) {
+    let has_short = p.effort.has_many()
+    let is_rough = p.effort.is_rough
+    let to = piece + std.num.min(p.effort.overlap, MOST_OVERLAP)
+    p.rows[0].set_end(std.num.max(p.lately.each_byte() * BIT / 256, 1))
+    p.rows[0].restart(to)
+    if is_rough { look_roughly(around, to, p.nears, mut p.sames) }
+    while to > 0 {
+        let from = (to - 1) / ROWS * ROWS
+        let rows = (to - from + 15) / 16 * 16
+        if has_short {
+            look_at_copies(around, piece, from, rows, p.longs, mut p.rows[0])
+            if p.depth > 1 { look_deeper(around, at, piece, from, rows, p.links, p.depth, mut p.rows[0]) }
+            // Nothing is before the first place, and all the others have at least that one.
+            if at + from == 0 { p.rows[0].sames[0] = 0 }
+            p.look_at_shorts(around, at, piece, from, rows)
+        } else if is_rough {
+            turn(p.nears, piece, from, rows, mut p.rows[0].nears)
+            turn(p.sames, piece, from, rows, mut p.rows[0].few_sames)
+        } else {
+            look_at_copies(around, piece, from, rows, p.nears, mut p.rows[0])
+        }
+        if !is_rough { look_at_bytes(around, piece, from, rows, p.prices.bytes, mut p.rows[0]) }
+        if is_new && has_short && to + ROWS > piece {
+            p.lately.guess(std.num.min(to - from, GUESSED), mut p.rows[0])
+            p.prices.set(p.lately.counts)
+            look_at_bytes(around, piece, from, rows, p.prices.bytes, mut p.rows[0])
+        }
+        if has_short && at < WINDOW {
+            plan_from<Yes, No, Yes, Yes>(around, at, piece, from, to, p.prices, mut p.rows[0])
+        } else if has_short && p.lately.key == 3 {
+            plan_from<No, No, Yes, Yes>(around, at, piece, from, to, p.prices, mut p.rows[0])
+        } else if has_short {
+            plan_from<No, No, Yes, No>(around, at, piece, from, to, p.prices, mut p.rows[0])
+        } else if is_rough && at < WINDOW {
+            plan_from<Yes, Yes, No, No>(around, at, piece, from, to, p.prices, mut p.rows[0])
+        } else if is_rough {
+            plan_from<No, Yes, No, No>(around, at, piece, from, to, p.prices, mut p.rows[0])
+        } else if at < WINDOW {
+            plan_from<Yes, No, No, No>(around, at, piece, from, to, p.prices, mut p.rows[0])
+        } else {
+            plan_from<No, No, No, No>(around, at, piece, from, to, p.prices, mut p.rows[0])
+        }
+        to = from
+    }
+    if p.depth > 1 { p.set_depth() }
+    follow(around, size, left, done, piece, mut p.rows[0], mut tokens, made)
+}
+
+/// Looks at one place more or less for each copy from the next part on, by how much longer the last one that was looked at made them. What
+/// each one adds is less than what the one before did, and in many inputs it is soon nothing.
+@overflow(wrap)
+priv fn Plan.set_depth(mut p: Plan) {
+    let (tried, won) = (p.rows[0].tried, p.rows[0].won)
+    if won * WORTH > tried && p.depth < p.effort.depth { p.depth += 1 }
+    if won * NOT_WORTH < tried && p.depth > 2 { p.depth -= 1 }
+}
+
+/// What was after the end of the part, `left` bytes after its start, will be something else.
+fn Plan.forget_end(mut p: Plan, around: [u8], at: u64, size: u64, left: u64) {
+    if p.threes_bits > 0 { forget_end(around, at, size, left, mut p.threes[0..1 << p.threes_bits]) }
+}
+
+/// Looks for the copies of each place of the part.
+@overflow(wrap)
+priv fn Plan.find(mut p: Plan, around: [u8], at: u64, size: u64) {
+    let none: [u16; 0] = []
+    match p.effort.search {
+        .One => if p.lately.key == 3 {
+            find_last<Three>(around, at, size, p.short_bits, mut p.lasts[0], mut p.nears, mut none)
+        } else {
+            find_last<Five>(around, at, size, p.short_bits, mut p.lasts[0], mut p.nears, mut none)
+        }
+        .Two => {
+            let table = p.table.view_of_mut()
+            let nears = p.nears.view_of_mut()
+            if p.lately.key == 3 {
+                find_both<Three>(around, at, size, p.effort.is_whole, mut table[0..1 << p.bits], mut nears)
+            } else {
+                find_both<Four>(around, at, size, p.effort.is_whole, mut table[0..1 << p.bits], mut nears)
+            }
+        }
+        _ => {
+            if at % (1 << 23) < PART && p.threes_bits == THREES_BITS { forget_threes(mut p.threes, at) }
+            // Where the input repeats itself for long, copies so short are not looked for.
+            if !p.is_long && p.lately.key == 3 { p.find_threes(around, at, size) }
+            find_last<Four>(around, at, size, p.short_bits, mut p.lasts[0], mut p.shorts, mut none)
+            if p.effort.search == .All {
+                find_five(around, at, size, mut p.fives[0..1 << p.short_bits], mut p.shorts)
+                find_last<Seven>(around, at, size, p.bits, mut p.lasts[1], mut p.longs, mut p.links)
+            } else {
+                find_last<Six>(around, at, size, p.bits, mut p.lasts[1], mut p.longs, mut p.links)
+            }
+        }
+    }
+}
+
+/// Looks for the copies of three bytes, and makes the table for it if there is none, or if the input is longer than what was told.
+priv fn Plan.find_threes(mut p: Plan, around: [u8], at: u64, size: u64) {
+    let has_room = p.threes_bits == THREES_BITS || at + size <= WINDOW
+    if p.threes_bits == 0 || !has_room { p.threes_bits = restart_threes(mut p.threes, if has_room { p.size } else { u64.MAX }, at) }
+    find_three(around, at, size, mut p.threes[0..1 << p.threes_bits], mut p.tinies)
+}
+
+/// Sets what each symbol takes, if they come up as much as `lately`.
+@inline(never)
+@overflow(wrap)
+priv fn Prices.set(mut p: Prices, lately: [u32; 320]) {
+    let near: u32 = 0
+    let far: u32 = 0
+    for i in 0..286u64 { near += lately[i] }
+    for i in FAR..FAR + 30 { far += lately[i] }
+    let near = log2(near)
+    let far = log2(far)
+    for i in 0..256u64 { p.bytes[i] = price(near, lately[i]).to_u16() | i.to_u16() << 8 }
+    let bits: u32 = 0
+    let all: u32 = 1
+    for i in 0..256u64 {
+        bits += (p.bytes[i] & 255).to_u32() * (lately[i] >> 3)
+        all += lately[i] >> 3
+    }
+    p.byte = (bits / all).to_u16()
+    let longs = [0u32; 32]
+    for i in 0..29u64 { longs[i] = price(near, lately[END + 1 + i]) + EXTRA[END + 1 + i].to_u32() * BIT }
+    // The long ones are few, and which one of them it is changes little: as one with another.
+    let long: u32 = 0
+    let many: u32 = 1
+    for i in 15..29u64 {
+        long += lately[END + 1 + i] * longs[i]
+        many += lately[END + 1 + i]
+    }
+    p.lengths[0] = NEVER
+    p.lengths[1] = NEVER
+    p.lengths[2] = NEVER
+    for length in SHORTEST..16 { p.lengths[length] = longs[(LENGTH_SYMBOL[length] & 31).to_u64()].to_u8() }
+    for length in 16..31u64 { p.longs[length - 16] = longs[(LENGTH_SYMBOL[length] & 31).to_u64()].to_u8() }
+    p.longs[15] = std.num.min(long / many, 254).to_u8()
+    p.less[0] = NEVER
+    p.longs_less[0] = p.lengths[15]
+    for i in 1..16u64 {
+        p.less[i] = p.lengths[i - 1]
+        p.longs_less[i] = p.longs[i - 1]
+    }
+    p.longs_less[15] = p.longs[15]
+    for i in 0..128u64 { p.of_length[i] = p.lengths[i >> 4].to_u16() }
+    for i in 10..15u64 {
+        long += lately[END + 1 + i] * longs[i]
+        many += lately[END + 1 + i]
+    }
+    p.rough_lengths = p.lengths
+    p.rough_lengths[15] = std.num.min(long / many, 254).to_u8()
+    p.fars[0] = price(far, lately[FAR]).to_u8()
+    for i in 1..30u64 {
+        let one = price(far, lately[FAR + i]).to_u8() + EXTRA[FAR + i] * BIT.to_u8()
+        if i < 14 { p.fars[i + 2] = one } else { p.farther[(i - 14) & 15] = one }
+    }
+    p.rough_fars[0] = p.fars[0]
+    p.rough_fars[1] = p.fars[3]
+    for i in 1..15u64 {
+        let (first, second) = (lately[FAR + i * 2], lately[FAR + i * 2 + 1])
+        let sum = first * price(far, first) + second * price(far, second)
+        p.rough_fars[i + 1] = (sum / (first + second)).to_u8() + EXTRA[FAR + i * 2] * BIT.to_u8()
+    }
+}
+
+/// What a symbol that comes up `count` times takes, if all of them come up as much as `all`, which is a logarithm.
+@inline(always)
+@overflow(wrap)
+priv fn price(all: u32, count: u32) -> u32 { std.num.min(std.num.max(((all - log2(count)) * BIT + 128) >> 8, LEAST), MOST_BITS) }
+
+/// How many places after a part are looked at, with nothing in them.
+priv const PADDING: u64 = 640
+
+/// Leaves in `sames` which bytes around each one of the places, `piece` for each piece, are those of the copy that is so near: a bit for each
+/// one, from the first of the [[FEW_BEFORE]] before it on.
+@inline(never)
+@overflow(wrap)
+priv fn look_roughly(around: [u8], piece: u64, nears: [u16], mut sames: [u16]) {
+    if around.len() < AROUND || nears.len() < PART + PADDING || sames.len() < PART + PADDING { return }
+    let i: u64 = 0
+    while i < piece * PIECES_OF_PART {
+        let place = std.num.min(i, PART)
+        let own = around[BEFORE - WINDOW - FEW_BEFORE + place..BEFORE + place + 24]
+        for k in 0..8u64 {
+            let near = (nears[place + k] & NEAREST.to_u16()).to_u64()
+            let mask = (std.simd.u8x16.load(own, WINDOW + k) == std.simd.u8x16.load(own, near + k)).bitmask()
+            sames[place + k] = mask.to_u16()
+        }
+        i += 8
+    }
+}
+
+/// Both things for a place of eight, whose bytes are in `own`.
+@inline(always)
+@overflow(wrap)
+priv fn look_at_place(own: [u8], k: u64, near: u32, mut sames: [u32], mut nears: [u16], at: u64) {
+    sames[at] = (std.simd.u8x32.load(own, WINDOW + k) == std.simd.u8x32.load(own, near.to_u64() + k)).bitmask()
+    nears[at] = near.to_u16()
+}
+
+/// Puts in the rows from `start` on how near the copy of each place is, and which bytes around it are those of the copy.
+@overflow(wrap)
+priv fn look_at_copies(around: [u8], piece: u64, start: u64, rows: u64, nears: [u16], mut r: Rows) {
+    for k in 0..PIECES_OF_PART {
+        let place = k * piece + start
+        let lane = lane_of(k)
+        let own = around[BEFORE + place - WINDOW - KNOWN_BEFORE..BEFORE + place + ROWS + 24]
+        look_at_lane(own, rows, nears[place..place + ROWS], r.zero[0].to_u64(), mut r.sames[k..k + 1009], mut r.nears[lane..lane + 1009])
+    }
+}
+
+/// The same for one piece, whose bytes start after the first ones of `around`, as many as the window has and [[KNOWN_BEFORE]] more.
+@inline(never)
+@overflow(wrap)
+priv fn look_at_lane(around: [u8], rows: u64, nears: [u16], zero: u64, mut sames: [u32], mut own_nears: [u16]) {
+    if around.len() < WINDOW + KNOWN_BEFORE + ROWS + 24 || nears.len() < ROWS || sames.len() < 1009 || own_nears.len() < 1009 { return }
+    let i: u64 = 0
+    while i < rows {
+        // As if it could be more: what is known of it is lost otherwise, and it is looked at each time whether it is in the slices.
+        let place = (i + zero) & (ROWS - 8)
+        let own = around[place..place + WINDOW + 40]
+        for k in 0..8u64 {
+            look_at_place(own, k, nears[place + k].to_u32() & NEAREST, mut sames, mut own_nears, place * 16 + k * 16)
+        }
+        i += 8
+    }
+}
+
+/// Changes the long copies in the rows for the longest of the `depth` last ones that `links` says. Only for those of eight bytes or more, and
+/// where the copy of a place after it does not go on back until there. Each piece waits for what is found in it, so four go at once.
+@inline(never)
+@overflow(wrap)
+priv fn look_deeper(around: [u8], at: u64, piece: u64, start: u64, rows: u64, links: [u16], depth: u64, mut r: Rows) {
+    if around.len() < AROUND || links.len() < WINDOW { return }
+    // A bit for each place of each piece that has a copy so long.
+    let is_long = longs_of(r.sames, rows, 0xfffe)
+    // Only the pieces that have some.
+    let pieces = [0u64; 16]
+    let lefts = [0u64; 16]
+    let count: u64 = 0
+    for k in 0..PIECES_OF_PART {
+        let left = left_of(is_long, mut r.covered, k)
+        pieces[count & 15] = k
+        lefts[count & 15] = left
+        count += if left != 0 { 1 } else { 0 }
+    }
+    let own = [pieces[0], pieces[1], pieces[2], pieces[3]]
+    let left = [
+        lefts[0], if count > 1 { lefts[1] } else { 0 }, if count > 2 { lefts[2] } else { 0 }, if count > 3 { lefts[3] } else { 0 },
+    ]
+    let next: u64 = 4
+    while left[0] | left[1] | left[2] | left[3] != 0 {
+        let (places, fars) = ([0u64; 4], [0u64; 4])
+        for n in 0..4u64 {
+            // The last place of those that are left. If there is none, the first one, and nothing changes but for the better.
+            let i = 63 - (left[n] | 1).leading_zeros() & 63
+            places[n] = own[n] * piece + start + i
+            fars[n] = WINDOW - (r.nears[i * 16 + (lane_of(own[n]) & 15)] & NEAREST.to_u16()).to_u64()
+        }
+        let a = Chain.of(around, at, places[0], fars[0])
+        let b = Chain.of(around, at, places[1], fars[1])
+        let c = Chain.of(around, at, places[2], fars[2])
+        let d = Chain.of(around, at, places[3], fars[3])
+        // How long the longest ones are before the last step.
+        let shorter = [0u32; 4]
+        for i in 1..depth {
+            if i + 1 == depth { shorter = [a.length, b.length, c.length, d.length] }
+            a.go(around, links)
+            b.go(around, links)
+            c.go(around, links)
+            d.go(around, links)
+        }
+        let (best, lengths) = ([a.far, b.far, c.far, d.far], [a.length, b.length, c.length, d.length])
+        for n in 0..4u64 {
+            let i = 63 - (left[n] | 1).leading_zeros() & 63
+            let k = own[n]
+            let place = places[n]
+            let far = best[n].to_u64()
+            r.nears[i * 16 + (lane_of(k) & 15)] = (WINDOW - far).to_u16()
+            let from = near_part(place) - KNOWN_BEFORE
+            r.sames[i * 16 + (k & 15)] = (std.simd.u8x32.load(around, from) == std.simd.u8x32.load(around, from - far)).bitmask()
+            let before = near_part(place) - 32
+            let is_same = std.simd.u8x32.load(around, before) == std.simd.u8x32.load(around, before - far)
+            let back = (~is_same.bitmask()).leading_zeros().to_u64()
+            if left[n] != 0 {
+                r.tried += 1
+                r.won += lengths[n] - shorter[n]
+                r.covered[k & 15] = back.saturating_sub(i).to_u32()
+            }
+            left[n] = left[n] & (1 << i) - 1 & ((1 << i) - 1 >> back)
+            // One that has ended gives way to another one.
+            if left[n] == 0 && next < count {
+                own[n] = pieces[next & 15]
+                left[n] = lefts[next & 15]
+                next += 1
+            }
+        }
+    }
+}
+
+/// Which places of a piece are left, without those that the copies of the places after them have.
+@inline(always)
+@overflow(wrap)
+priv fn left_of(is_long: [u64; 16], mut covered: [u32; 16], k: u64) -> u64 {
+    let count = covered[k & 15].to_u64()
+    covered[k & 15] = 0
+    is_long[k & 15] & (0xffff_ffff_ffff_ffff >> count)
+}
+
+/// As [[inside]], also for the places that are planned after the part.
+@inline(always)
+@overflow(wrap)
+priv fn near_part(place: u64) -> u64 { BEFORE + std.num.min(place, PART + MOST_OVERLAP) }
+
+/// A bit for each one of the [[ROWS]] places of each piece whose copy has eight bytes or more, and not so many as `most` says, by the bits after
+/// those.
+@inline(always)
+@overflow(wrap)
+priv fn longs_of(sames: [u32; 1024], rows: u64, most: u16) -> [u64; 16] {
+    let of_rows = [0u16; 64]
+    let half = std.simd.u32x8.splat(16)
+    let low = std.simd.u32x8.splat(0xffff)
+    for i in 0..rows & 127 {
+        let row = (i & 63) * 16
+        let evens = std.simd.u32x8.load_slice(sames, row)
+        let odds = std.simd.u32x8.load_slice(sames, row + 8)
+        let same = halves(evens & low | odds << half)
+        let rest = halves(evens >> half | odds & ~low)
+        let is_so = (same >= all16(0xff00)) & (rest <= all16(most))
+        of_rows[i & 63] = is_so.bitmask().to_u16()
+    }
+    let all = [0u64; 16]
+    for part in 0..4u64 {
+        let some = std.simd.u16x16.load_slice(of_rows, part * 16)
+        for k in 0..16u64 {
+            let bit = all16(1 << (lane_of(k) & 15).to_u16())
+            all[k] |= ((some & bit) == bit).bitmask().to_u64() << part * 16
+        }
+    }
+    all
+}
+
+/// The last copies of a place, from one to the one before it.
+///
+/// Where the next one is, is only known once the one before is read, and they are far apart. So [[look_deeper]] goes over four of these, step by
+/// step: what waits is little enough for the processor to see all of it at once.
+@derive(Copy)
+priv struct Chain {
+    /// Where the place is in `around`, and the 32 bits below of where it is in the input.
+    from: u64
+    now: u32
+    /// How far a copy can be.
+    limit: u32
+    /// The copy that is looked at.
+    source: u32
+    /// How far the longest one is, and how long.
+    far: u32
+    length: u32
+}
+
+/// The chain of a `place` of the part, from the copy that is `far` bytes before it. `at` is how much of the input there is before the part.
+@inline(always)
+@overflow(wrap)
+priv fn Chain.of(around: [u8], at: u64, place: u64, far: u64) -> Chain {
+    let from = near_part(place)
+    let now = (at + place).to_u32()
+    // If the first one is not near, neither is what is found from it, but nothing is asked from it.
+    let c = Chain { from, now, limit: std.num.min(at + place, WINDOW).to_u32(), source: now - far.to_u32(), far: far.to_u32(), length: 0 }
+    c.length = c.length_of(around, c.far)
+    c
+}
+
+/// How long the copy that is so far is, up to 32.
+@inline(always)
+@overflow(wrap)
+priv fn Chain.length_of(c: Chain, around: [u8], far: u32) -> u32 {
+    let is_same = std.simd.u8x32.load(around, c.from) == std.simd.u8x32.load(around, c.from - far.to_u64())
+    (~is_same.bitmask()).trailing_zeros()
+}
+
+/// Goes to the next copy.
+@inline(always)
+@overflow(wrap)
+priv fn Chain.go(mut c: Chain, around: [u8], links: [u16]) {
+    c.source = links[c.source.to_u64() & (WINDOW - 1)].to_u32()
+    let far = c.now - c.source & 0xffff
+    far = if far - 1 >= c.limit { c.far } else { far }
+    let length = c.length_of(around, far)
+    c.far = if length > c.length { far } else { c.far }
+    c.length = if length > c.length { length } else { c.length }
+}
+
+/// Puts in the rows from `start` on how near the short copies are, and how long. Those of three bytes are of three bytes.
+@overflow(wrap)
+priv fn Plan.look_at_shorts(mut p: Plan, around: [u8], at: u64, piece: u64, start: u64, rows: u64) {
+    for k in 0..PIECES_OF_PART {
+        let place = k * piece + start
+        let own = around[BEFORE + place - WINDOW..BEFORE + place + ROWS + 16]
+        look_at_short(own, rows, p.shorts[place..place + ROWS], mut p.short_numbers[place..place + ROWS])
+    }
+    turn(p.short_numbers, piece, start, rows, mut p.rows[0].short_numbers)
+    turn(p.shorts, piece, start, rows, mut p.rows[0].short_nears)
+    if p.lately.key == 3 {
+        turn(p.tinies, piece, start, rows, mut p.rows[0].tiny_nears)
+    } else if at < WINDOW {
+        p.rows[0].tiny_nears = [0; 1024]
+    }
+}
+
+/// The 16 bits of `a` and `b`, one of each in turns: the first four of each half, or the last four.
+@inline(always)
+priv fn weave(x: simd<u16, 16>, y: simd<u16, 16>) -> (simd<u16, 16>, simd<u16, 16>) {
+    let a = std.simd.u16x16.to_array(x)
+    let b = std.simd.u16x16.to_array(y)
+    (
+        std.simd.u16x16.from_array([a[0], b[0], a[1], b[1], a[2], b[2], a[3], b[3], a[8], b[8], a[9], b[9], a[10], b[10], a[11], b[11]]),
+        std.simd.u16x16.from_array([a[4], b[4], a[5], b[5], a[6], b[6], a[7], b[7], a[12], b[12], a[13], b[13], a[14], b[14], a[15], b[15]]),
+    )
+}
+
+/// The same by pairs.
+@inline(always)
+priv fn weave_pairs(x: simd<u16, 16>, y: simd<u16, 16>) -> (simd<u16, 16>, simd<u16, 16>) {
+    let a = std.simd.u32x8.to_array(pairs(x))
+    let b = std.simd.u32x8.to_array(pairs(y))
+    (
+        halves(std.simd.u32x8.from_array([a[0], b[0], a[1], b[1], a[4], b[4], a[5], b[5]])),
+        halves(std.simd.u32x8.from_array([a[2], b[2], a[3], b[3], a[6], b[6], a[7], b[7]])),
+    )
+}
+
+/// The same by fours.
+@inline(always)
+priv fn weave_fours(x: simd<u16, 16>, y: simd<u16, 16>) -> (simd<u16, 16>, simd<u16, 16>) {
+    let a = std.simd.u32x8.to_array(pairs(x))
+    let b = std.simd.u32x8.to_array(pairs(y))
+    (
+        halves(std.simd.u32x8.from_array([a[0], a[1], b[0], b[1], a[4], a[5], b[4], b[5]])),
+        halves(std.simd.u32x8.from_array([a[2], a[3], b[2], b[3], a[6], a[7], b[6], b[7]])),
+    )
+}
+
+/// The first half of both, and the last one.
+@inline(always)
+priv fn weave_halves(x: simd<u16, 16>, y: simd<u16, 16>) -> (simd<u16, 16>, simd<u16, 16>) {
+    let a = std.simd.u32x8.to_array(pairs(x))
+    let b = std.simd.u32x8.to_array(pairs(y))
+    (
+        halves(std.simd.u32x8.from_array([a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]])),
+        halves(std.simd.u32x8.from_array([a[4], a[5], a[6], a[7], b[4], b[5], b[6], b[7]])),
+    )
+}
+
+/// Puts in rows what there is for the [[ROWS]] places from `start` on of each piece.
+@inline(never)
+@overflow(wrap)
+priv fn turn(places: [u16], piece: u64, start: u64, rows: u64, mut to: [u16; 1024]) {
+    if places.len() < PART + PADDING { return }
+    let from = places[0..PART + PADDING]
+    let i: u64 = 0
+    while i < rows {
+        let row = (i & (ROWS - 16)) * 16
+        // Sixteen places of the first four pieces and of those eight after them, and then of the others. That leaves the ones of each place, and
+        // of the one eight after it, together: those of the second time, eight rows below.
+        for half in 0..2u64 {
+            let k = half * 4
+            let (a0, a1) = weave(row_of(from, piece, start + i, k), row_of(from, piece, start + i, k + 8))
+            let (b0, b1) = weave(row_of(from, piece, start + i, k + 1), row_of(from, piece, start + i, k + 9))
+            let (c0, c1) = weave(row_of(from, piece, start + i, k + 2), row_of(from, piece, start + i, k + 10))
+            let (d0, d1) = weave(row_of(from, piece, start + i, k + 3), row_of(from, piece, start + i, k + 11))
+            let (e0, e1) = weave_pairs(a0, b0)
+            let (e2, e3) = weave_pairs(a1, b1)
+            let (f0, f1) = weave_pairs(c0, d0)
+            let (f2, f3) = weave_pairs(c1, d1)
+            let (g0, g1) = weave_fours(e0, f0)
+            let (g2, g3) = weave_fours(e1, f1)
+            let (g4, g5) = weave_fours(e2, f2)
+            let (g6, g7) = weave_fours(e3, f3)
+            let all = [g0, g1, g2, g3, g4, g5, g6, g7]
+            for n in 0..8u64 { std.simd.u16x16.store_slice(all[n], mut to, row + half * 128 + n * 16) }
+        }
+        for k in 0..8u64 {
+            let first = std.simd.u16x16.load_slice(to, row + k * 16)
+            let last = std.simd.u16x16.load_slice(to, row + 128 + k * 16)
+            let (low, high) = weave_halves(first, last)
+            std.simd.u16x16.store_slice(low, mut to, row + k * 16)
+            std.simd.u16x16.store_slice(high, mut to, row + 128 + k * 16)
+        }
+        i += 16
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn row_of(from: [u16], piece: u64, start: u64, k: u64) -> simd<u16, 16> {
+    std.simd.u16x16.load_slice(from, std.num.min(start + k * piece, PART + PADDING - 16))
+}
+
+/// The eight bytes from each of the first four places on, and from each of the next four.
+priv const EIGHTS: [u8; 32] = [
+    0, 1, 2, 3, 4, 5, 6, 7, 1, 2, 3, 4, 5, 6, 7, 8, 2, 3, 4, 5, 6, 7, 8, 9, 3, 4, 5, 6, 7, 8, 9, 10,
+]
+
+/// How long the short copies of one piece are, up to 8, or 0 if there is none. Its bytes start after as many as the window has.
+@inline(never)
+@overflow(wrap)
+priv fn look_at_short(around: [u8], rows: u64, nears: [u16], mut lengths: [u16]) {
+    if around.len() < WINDOW + ROWS + 16 || nears.len() < ROWS || lengths.len() < ROWS { return }
+    // By fours, since what some processors wait for here is how many times something is written: which bytes are the same, 8 bits each.
+    let masks = [0u8; 64]
+    let first = std.simd.u8x32.load(EIGHTS, 0)
+    let last = first + std.simd.u8x32.splat(4)
+    let i: u64 = 0
+    while i < rows {
+        let place = i & (ROWS - 8)
+        let own = twice(std.simd.u8x16.load(around, WINDOW + place))
+        let low = std.simd.u8x32.swizzle(own, first) == four_at(around, nears, place)
+        let high = std.simd.u8x32.swizzle(own, last) == four_at(around, nears, place + 4)
+        std.bytes.store_u64_le_slice(mut masks, place, low.bitmask().to_u64() | high.bitmask().to_u64() << 32)
+        i += 8
+    }
+    let logs = twice(std.simd.u8x16.from_array(LOGS))
+    let all = [0u16; 64]
+    for i in 0..64u64 { all[i] = masks[i].to_u16() }
+    i = 0
+    while i < rows {
+        let place = i & (ROWS - 16)
+        let on = std.simd.u16x16.load_slice(all, place)
+        let length = look_up(logs, (((on + all16(1)) & ~on) * all16(0x135e)) >> all16(12) | all16(0x8000))
+        let is_none = std.simd.u16x16.load_slice(nears, place) == all16(0)
+        std.simd.u16x16.store_slice(std.simd.u16x16.select(is_none, all16(0), length), mut lengths, place)
+        i += 16
+    }
+}
+
+/// The eight bytes that the copies of four places have.
+@inline(always)
+@overflow(wrap)
+priv fn four_at(around: [u8], nears: [u16], place: u64) -> simd<u8, 32> {
+    let all = [0u8; 32]
+    for k in 0..4u64 {
+        let near = (nears[place + k] & NEAREST.to_u16()).to_u64()
+        std.bytes.store_u64_le_slice(mut all, k * 8, std.bytes.load_u64_le(around, near + place + k))
+    }
+    std.simd.u8x32.load(all, 0)
+}
+
+/// Puts in the rows the byte of each place and what it takes.
+@overflow(wrap)
+priv fn look_at_bytes(around: [u8], piece: u64, start: u64, rows: u64, prices: [u16; 256], mut r: Rows) {
+    for k in 0..PIECES_OF_PART {
+        let from = BEFORE + k * piece + start
+        let lane = lane_of(k)
+        look_at_piece(around[from..from + ROWS], rows, prices, r.zero[0].to_u64(), mut r.bytes[lane..lane + 1009])
+    }
+}
+
+/// The same for one piece. Why `zero` is there, in [[look_at_lane]].
+@inline(never)
+@overflow(wrap)
+priv fn look_at_piece(own: [u8], rows: u64, prices: [u16; 256], zero: u64, mut bytes: [u16]) {
+    if own.len() < ROWS || bytes.len() < 1009 { return }
+    let i: u64 = 0
+    while i < rows {
+        let place = (i + zero) & (ROWS - 8)
+        for k in 0..8u64 { bytes[place * 16 + k * 16] = prices[own[place + k].to_u64()] }
+        i += 8
+    }
+}
+
+/// How many bytes each quarter of a row of costs has: the first four pieces, four from the piece 8 on, and the rest of both. The quarters
+/// are apart because what is written whole and read soon after in small pieces makes some processors wait, if it has more than 16 bytes.
+priv const COST_ROW: u64 = 16
+/// How far a quarter is from the one before: not a whole number of pages, for one not to be taken for the other.
+priv const QUARTER: u64 = 14400
+/// As much of the costs as a number of 16 bits can say, and the quarters after the first one.
+priv const AHEAD: u64 = 65536 + 3 * QUARTER + 16
+
+/// Where in the costs the end of the pieces is, whatever they have.
+priv const END_ROW: u64 = 640
+
+/// Sets what is left from the end of the pieces on. What comes after is not known: going past the end saves `past` for each byte.
+@overflow(wrap)
+priv fn Rows.set_end(mut r: Rows, past: u32) {
+    if past == r.past { return }
+    r.past = past
+    for i in 0..LONGEST + 1 { r.set_after(i) }
+}
+
+/// The same for the place that is so far from the end.
+@inline(always)
+@overflow(wrap)
+priv fn Rows.set_after(mut r: Rows, i: u64) {
+    let cost = (LONGEST - i).to_u32() * r.past
+    let both = std.simd.u32x8.splat(cost + r.past | cost << 16)
+    store_costs(both, both, mut r.costs, (END_ROW + i) * COST_ROW)
+    std.simd.u16x16.store_slice(all16(cost.to_u16()), mut r.whole_costs, (END_ROW + i) * 16)
+}
+
+/// Starts at the end of pieces of `piece` places, once [[Rows.set_end]] has set what comes after.
+@overflow(wrap)
+priv fn Rows.restart(mut r: Rows, piece: u64) {
+    if piece > END_ROW { return }
+    r.shift = END_ROW - piece
+    r.covered = [0; 16]
+    r.tried = 0
+    r.won = 0
+    // The only one that is written with something else.
+    r.set_after(0)
+    r.copies = [0; 16]
+    r.cost = [(LONGEST.to_u32() * r.past).to_u16(); 16]
+    r.costs_after = [((LONGEST - 1).to_u32() * r.past).to_u16(); 16]
+    r.costs_after_that = [((LONGEST - 2).to_u32() * r.past).to_u16(); 16]
+}
+
+@inline(always)
+fn all16(x: u16) -> simd<u16, 16> { std.simd.u16x16.splat(x) }
+
+/// From the row `end` back to `start`, the cheapest step from each place of the pieces. It is `IsFirst` where a copy could have its source before
+/// the start of the input, and `IsRough` from what [[look_roughly]] says, where all bytes take the same. It `HasShort` with more than one copy
+/// for each place, and `HasTiny` with one of three bytes too.
+///
+/// The ends of a row are written at 0 and read at another 0: if it were seen that they are the same, they would be taken out of the
+/// vector one by one, which is slower.
+@inline(never)
+@overflow(wrap)
+priv fn plan_from<IsFirst: Flag, IsRough: Flag, HasShort: Flag, HasTiny: Flag>(
+    around: [u8], at: u64, piece: u64, start: u64, end: u64, prices: Prices, mut r: Rows,
+) {
+    if end > LONG_PIECE { return }
+    let (is_first, is_rough, has_short, has_tiny) = (IsFirst.is_on(), IsRough.is_on(), HasShort.is_on(), HasTiny.is_on())
+    let zero_place = r.zero[0].to_u64() & 15
+    let lengths = twice(std.simd.u8x16.load(if has_short { prices.lengths } else { prices.rough_lengths }, 0))
+    let longs = twice(std.simd.u8x16.load(prices.longs, 0))
+    let less_lengths = twice(std.simd.u8x16.load(prices.less, 0))
+    let less_longs = twice(std.simd.u8x16.load(prices.longs_less, 0))
+    let fars = twice(std.simd.u8x16.load(prices.rough_fars, 0))
+    let exact_fars = twice(std.simd.u8x16.load(prices.fars, 0))
+    let farther = twice(std.simd.u8x16.load(prices.farther, 0))
+    let logs = twice(std.simd.u8x16.from_array(LOGS))
+    let nearest = twice(std.simd.u8x16.from_array(NEAREST_FOUR))
+    let rest_of_them = twice(std.simd.u8x16.from_array(FOUR_BEFORE))
+    let few_before = twice(std.simd.u8x16.from_array(ONLY_FOUR))
+    let half = std.simd.u32x8.splat(16)
+    let high = std.simd.u32x8.splat(0xffff_0000)
+    let zero = all16(0)
+    let one = all16(1)
+    // Not known when this is compiled, for the choices with it not to be made with the instruction for that, which is slow.
+    let full = all16(r.zero[0] - 1)
+    let low = all16(255)
+    // The bytes above of what is looked up have their highest bit, which gives 0.
+    let top = all16(0x8000)
+    let backs = all16((1 << LONG) - 1)
+    let copy = std.simd.u16x16.from_array(r.copies)
+    let near = std.simd.u16x16.from_array(r.copy_nears)
+    let before = copy & backs
+    let cost = std.simd.u16x16.from_array(r.cost)
+    let cost_after = std.simd.u16x16.from_array(r.costs_after)
+    let cost_after_that = std.simd.u16x16.from_array(r.costs_after_that)
+    let one_byte = all16(prices.byte)
+    let of_three = all16(prices.lengths[3].to_u16())
+    let far = std.simd.u16x16.from_array(r.copy_fars)
+    let least = if is_first { std.simd.u16x16.from_array(leasts(at + end, piece)) } else { zero }
+    let i = end
+    while i > start {
+        i -= 1
+        let place = (i & (ROWS - 1)) * 16
+        let row = i & (LONG_PIECE - 1)
+        // The copy of the next place, if the byte here is the same too.
+        let last = (copy + backs) & std.simd.u16x16.select(before == zero, zero, full)
+        let own_near = std.simd.u16x16.load_slice(r.nears, place)
+        // The first byte that isn't the same, from the place on, is the only bit of a number, and which one it is, a multiplication says.
+        let (first, own_before) = if is_rough {
+            let same = std.simd.u16x16.load_slice(r.few_sames, place)
+            let on = same >> all16(FEW_BEFORE.to_u16())
+            ((on + one) & ~on, look_up(few_before, same & all16(15) | top))
+        } else {
+            let evens = std.simd.u32x8.load_slice(r.sames, place)
+            let odds = std.simd.u32x8.load_slice(r.sames, place + 8)
+            let same = halves(evens & ~high | odds << half)
+            let on = same >> all16(8) | halves(evens >> half | odds & high) << all16(8)
+            let behind = same & low
+            ((on + one) & ~on, least_of(look_up(nearest, behind >> all16(4)), look_up(rest_of_them, behind & all16(15) | top)))
+        }
+        if is_first {
+            // Nor what is before the start of the input. From 8 on it can also mean that nobody knows.
+            least = least + one
+            let rest = own_near - least
+            own_before = least_of(own_before, rest | (is_under(all16(7), rest) & full))
+            if !has_short {
+                // Only here there are places without a copy, and they have one that is too far.
+                let is_out = own_near < least
+                first = std.simd.u16x16.select(is_out, one, first)
+                own_before = std.simd.u16x16.select(is_out, zero, own_before)
+            }
+        }
+        let own_length = look_up(logs, (first * all16(0x135e)) >> all16(12) | top)
+        let own = own_length << all16(LONG) | own_before
+        let is_more = own_length == all16(if is_rough { FEW_LENGTH } else { KNOWN_LENGTH }.to_u16())
+        copy = most_of(last, own)
+        // If they are the same, the nearest one.
+        let is_last = std.simd.u16x16.select(copy == last, full, zero)
+        let is_own = std.simd.u16x16.select(copy == own, full, zero)
+        near = most_of(near & is_last, own_near & is_own)
+        far = if has_short { far_price(near, exact_fars, farther) } else { look_up(fars, (symbol_of(near) >> one) + all16(0x8000 - 127)) }
+        before = copy & backs
+        // Those that go on for longer than what was looked at, forwards or back.
+        let is_new = (own > (last | backs)) & is_more
+        let pending = (before == all16(UNKNOWN)) | is_new
+        if pending.any() {
+            let rest = pending.bitmask()
+            let copies = std.simd.u16x16.to_array(copy)
+            let nears = std.simd.u16x16.to_array(near)
+            while rest != 0 {
+                let lane = rest.trailing_zeros() & 15
+                rest &= rest - 1
+                let own_place = (lane >> 1 | (lane & 1) << 3).to_u64() * piece + i
+                let whole = look(around, at, own_place, nears[lane.to_u64()], copies[lane.to_u64()])
+                let is_lane = std.simd.u16x16.from_array(LANES) == all16(lane.to_u16())
+                copy = std.simd.u16x16.select(is_lane, all16(whole), copy)
+            }
+            before = copy & backs
+        }
+        let (taken, with_copy) = costs_with(mut r, row, zero_place, !has_short, copy >> all16(LONG), far, lengths, longs, less_lengths, less_longs)
+        let taken_near = near
+        if has_short {
+            // The short copies have few lengths, and all of them are tried: whole rows of costs, without those that are not so long.
+            let short_near = std.simd.u16x16.load_slice(r.short_nears, place)
+            let short_length = std.simd.u16x16.load_slice(r.short_numbers, place)
+            let short_far = far_price(short_near, exact_fars, farther)
+            let whole_rows = r.whole_costs[(r.shift + row) * 16..(r.shift + row) * 16 + 128]
+            let with_short = full
+            let short_taken = zero
+            for length in 4..8u64 {
+                let price = short_far + std.simd.u16x16.load_slice(prices.of_length, length * 16)
+                let cost_there = std.simd.u16x16.load_slice(whole_rows, length * 16) + price
+                let with_this = cost_there | (is_under(short_length, all16(length.to_u16())) & full)
+                with_short = least_of(with_short, with_this)
+                short_taken = most_of(short_taken, std.simd.u16x16.select(with_short == with_this, full, zero) & all16(length.to_u16()))
+            }
+            let least = least_of(with_short, with_copy)
+            let is_long = std.simd.u16x16.select(least == with_copy, full, zero)
+            taken = taken & is_long | short_taken & ~is_long
+            taken_near = near & is_long | short_near & ~is_long
+            with_copy = least
+        }
+        if has_tiny {
+            let tiny_near = std.simd.u16x16.load_slice(r.tiny_nears, place)
+            let is_none = std.simd.u16x16.select(tiny_near == zero, full, zero)
+            let with_tiny = cost_after_that + of_three + far_price(tiny_near, exact_fars, farther) | is_none
+            with_copy = least_of(with_copy, with_tiny)
+            let is_tiny = std.simd.u16x16.select(with_copy == with_tiny, full, zero)
+            taken = taken & ~is_tiny | all16(3) & is_tiny
+            taken_near = taken_near & ~is_tiny | tiny_near & is_tiny
+        }
+        let byte = if is_rough { one_byte } else { std.simd.u16x16.load_slice(r.bytes, place) }
+        let next = cost
+        cost_after_that = cost_after
+        cost_after = cost
+        cost = least_of(cost + (byte & low), with_copy)
+        let is_copy = std.simd.u16x16.select(cost == with_copy, full, zero)
+        std.simd.u16x16.store_slice(taken_near & is_copy, mut r.steps, row * 16)
+        std.simd.u16x16.store_slice(taken & is_copy, mut r.step_lengths, row * 16)
+        let (this, that) = (pairs(cost), pairs(next))
+        store_costs(this & ~high | that << half, this >> half | that & high, mut r.costs, (r.shift + row + 1) * COST_ROW)
+        if has_short { std.simd.u16x16.store_slice(cost, mut r.whole_costs, (r.shift + row) * 16) }
+    }
+    r.copies = std.simd.u16x16.to_array(copy)
+    r.copy_nears = std.simd.u16x16.to_array(near)
+    r.copy_fars = std.simd.u16x16.to_array(far)
+    r.cost = std.simd.u16x16.to_array(cost)
+    r.costs_after = std.simd.u16x16.to_array(cost_after)
+    r.costs_after_that = std.simd.u16x16.to_array(cost_after_that)
+}
+
+/// What is left takes with the copies of a row, of those lengths and so near, whole or with one byte less, and the length of the best one.
+@inline(always)
+@overflow(wrap)
+priv fn costs_with(
+    mut r: Rows, row: u64, z: u64, is_rough: bool, whole_length: simd<u16, 16>, far: simd<u16, 16>,
+    lengths: simd<u8, 32>, longs: simd<u8, 32>, less_lengths: simd<u8, 32>, less_longs: simd<u8, 32>,
+) -> (simd<u16, 16>, simd<u16, 16>) {
+    let half = std.simd.u32x8.splat(16)
+    let high = std.simd.u32x8.splat(0xffff_0000)
+    let length = least_of(most_of(whole_length, all16(2)), all16(LONGEST.to_u16()))
+    // Each half apart, for what [[COST_ROW]] says.
+    let ends = std.simd.u32x8.to_array(pairs(length << all16(4)))
+    std.simd.u32x4.store(std.simd.u32x4.from_array([ends[0], ends[1], ends[2], ends[3]]), mut r.ends, 0)
+    std.simd.u32x4.store(std.simd.u32x4.from_array([ends[4], ends[5], ends[6], ends[7]]), mut r.ends, 32)
+    let ahead = r.costs[(r.shift + row) * COST_ROW..(r.shift + row) * COST_ROW + AHEAD]
+    // By pairs: with one byte less, and whole.
+    let evens = std.simd.u32x8.from_array([
+        cost_at(ahead, r.ends, z, 0), cost_at(ahead, r.ends, z + 4, 4), cost_at(ahead, r.ends, z + 8, 8),
+        cost_at(ahead, r.ends, z + 12, 12), cost_at(ahead, r.ends, z + 32, 2 * QUARTER), cost_at(ahead, r.ends, z + 36, 2 * QUARTER + 4),
+        cost_at(ahead, r.ends, z + 40, 2 * QUARTER + 8), cost_at(ahead, r.ends, z + 44, 2 * QUARTER + 12),
+    ])
+    let odds = std.simd.u32x8.from_array([
+        cost_at(ahead, r.ends, z + 2, QUARTER), cost_at(ahead, r.ends, z + 6, QUARTER + 4), cost_at(ahead, r.ends, z + 10, QUARTER + 8),
+        cost_at(ahead, r.ends, z + 14, QUARTER + 12), cost_at(ahead, r.ends, z + 34, 3 * QUARTER),
+        cost_at(ahead, r.ends, z + 38, 3 * QUARTER + 4), cost_at(ahead, r.ends, z + 42, 3 * QUARTER + 8),
+        cost_at(ahead, r.ends, z + 46, 3 * QUARTER + 12),
+    ])
+    let whole = halves(evens >> half | odds & high)
+    let less = halves(evens & ~high | odds << half)
+    let top = all16(0x8000)
+    if is_rough {
+        whole = whole + look_up(lengths, least_of(length, all16(15)) | top)
+        less = less + look_up(lengths, least_of(length - all16(1), all16(15)) | top)
+    } else {
+        // Up to 15 from the first table, and from there on from the other one.
+        let (short, long) = (least_of(length, all16(16)) | top, least_of(length, all16(31)) + all16(0x80f0))
+        whole = whole + look_up(lengths, short) + look_up(longs, long)
+        less = less + look_up(less_lengths, short) + look_up(less_longs, long)
+    }
+    let best = least_of(whole, less)
+    // One less if it is that one.
+    let taken = length - all16(1) + std.simd.u16x16.select(best == whole, all16(1), all16(0))
+    (taken, best + far)
+}
+
+/// By the four bits above of a number with only one bit times 0x135e, which bit it is. That of 0 is as the last one.
+priv const LOGS: [u8; 16] = [15, 0, 1, 4, 2, 8, 5, 10, 14, 3, 7, 9, 13, 6, 12, 11]
+/// By which of the four bytes before a place are those of the copy, how many are, from the place back. If they are all, a lot, for
+/// the ones before to say it. And the same for those: after the first four, and [[UNKNOWN]] more if they are all.
+priv const NEAREST_FOUR: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 3, 255]
+priv const FOUR_BEFORE: [u8; 16] = [4, 4, 4, 4, 4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 7, 72]
+/// The first one where nobody looks at the ones before.
+priv const ONLY_FOUR: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 3, 4]
+
+/// How near the copies of the place `place` of each piece can be, for their source not to be before the start of the input. It is not
+/// longer than a window up to there.
+@inline(always)
+@overflow(wrap)
+priv fn leasts(place: u64, piece: u64) -> [u16; 16] {
+    let all = [0u16; 16]
+    for k in 0..PIECES_OF_PART { all[lane_of(k) & 15] = (WINDOW - place - k * piece).to_u16() }
+    all
+}
+
+@inline(always)
+fn least_of(a: simd<u16, 16>, b: simd<u16, 16>) -> simd<u16, 16> { std.simd.u16x16.select(a < b, a, b) }
+
+/// All the bits where the first is under the second, if none of them has the highest bit: some processors only know how to compare numbers
+/// that can be under 0.
+@inline(always)
+priv fn is_under(a: simd<u16, 16>, b: simd<u16, 16>) -> simd<u16, 16> {
+    let (first, second) = ([0u8; 32], [0u8; 32])
+    std.simd.u16x16.store(a, mut first, 0)
+    std.simd.u16x16.store(b, mut second, 0)
+    let is_so = std.simd.i16x16.load(first, 0) < std.simd.i16x16.load(second, 0)
+    std.simd.u16x16.select(is_so, std.simd.u16x16.splat(0xffff), std.simd.u16x16.splat(0))
+}
+
+@inline(always)
+fn most_of(a: simd<u16, 16>, b: simd<u16, 16>) -> simd<u16, 16> { std.simd.u16x16.select(a > b, a, b) }
+
+/// What the table has for the byte below of each one.
+@inline(always)
+priv fn look_up(table: simd<u8, 32>, at: simd<u16, 16>) -> simd<u16, 16> {
+    let bytes = [0u8; 32]
+    std.simd.u16x16.store(at, mut bytes, 0)
+    std.simd.u16x16.load(std.simd.u8x32.to_array(std.simd.u8x32.swizzle(table, std.simd.u8x32.load(bytes, 0))), 0)
+}
+
+/// Eight of 32 bits as 16 of 16.
+@inline(always)
+fn halves(x: simd<u32, 8>) -> simd<u16, 16> {
+    let bytes = [0u8; 32]
+    std.simd.u32x8.store(x, mut bytes, 0)
+    std.simd.u16x16.load(bytes, 0)
+}
+
+/// The other way around.
+@inline(always)
+priv fn pairs(x: simd<u16, 16>) -> simd<u32, 8> {
+    let bytes = [0u8; 32]
+    std.simd.u16x16.store(x, mut bytes, 0)
+    std.simd.u32x8.load(bytes, 0)
+}
+
+/// What the distances take.
+@inline(always)
+@overflow(wrap)
+priv fn far_price(near: simd<u16, 16>, fars: simd<u8, 32>, farther: simd<u8, 32>) -> simd<u16, 16> {
+    let symbol = symbol_of(near)
+    look_up(fars, symbol + all16(0x8000 - 254)) + look_up(farther, symbol + all16(0x80f0 - 254))
+}
+
+/// The symbol of the distance, and 256 more, but for the first two, which have 254 and 257. It is the exponent of a float and the first
+/// bit of the rest: that of the distance minus 1, twice as much, and one more for 0 to be nothing special.
+@inline(always)
+@overflow(wrap)
+fn symbol_of(near: simd<u16, 16>) -> simd<u16, 16> {
+    let twice = pairs(~(near + near))
+    let evens = std.simd.u32x8.to_array(twice & std.simd.u32x8.splat(0xffff))
+    let odds = std.simd.u32x8.to_array(twice >> std.simd.u32x8.splat(16))
+    for i in 0..8u64 {
+        evens[i] = std.f32.to_bits(evens[i].to_i32().to_f32())
+        odds[i] = std.f32.to_bits(odds[i].to_i32().to_f32())
+    }
+    let half = std.simd.u32x8.splat(22)
+    halves(std.simd.u32x8.from_array(evens) >> half | std.simd.u32x8.from_array(odds) >> half << std.simd.u32x8.splat(16))
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn store_costs(first: simd<u32, 8>, second: simd<u32, 8>, mut to: [u8], at: u64) {
+    let a = std.simd.u32x8.to_array(first)
+    let b = std.simd.u32x8.to_array(second)
+    std.simd.u32x4.store(std.simd.u32x4.from_array([a[0], a[1], a[2], a[3]]), mut to, at)
+    std.simd.u32x4.store(std.simd.u32x4.from_array([b[0], b[1], b[2], b[3]]), mut to, at + QUARTER)
+    std.simd.u32x4.store(std.simd.u32x4.from_array([a[4], a[5], a[6], a[7]]), mut to, at + 2 * QUARTER)
+    std.simd.u32x4.store(std.simd.u32x4.from_array([b[4], b[5], b[6], b[7]]), mut to, at + 3 * QUARTER)
+}
+
+/// The two costs at the end of the copy that the ends have at `from`.
+@inline(always)
+@overflow(wrap)
+priv fn cost_at(ahead: [u8], ends: [u8; 128], from: u64, piece: u64) -> u32 {
+    std.bytes.load_u32_le(ahead, (std.bytes.load_u32_le(ends, from) & 0xffff).to_u64() + piece)
+}
+
+/// The bits of each one as a float.
+@inline(always)
+priv fn as_float(x: simd<u32, 8>) -> simd<u32, 8> {
+    let xs = std.simd.u32x8.to_array(x)
+    let all = [0u32; 8]
+    for i in 0..8u64 { all[i] = std.f32.to_bits(xs[i].to_i32().to_f32()) }
+    std.simd.u32x8.from_array(all)
+}
+
+/// Counts how long the copy at `place` is, if it goes on after what was looked at, and again how many bytes before the place are the same.
+@inline(never)
+@overflow(wrap)
+priv fn look(around: [u8], at: u64, place: u64, near: u16, copy: u16) -> u16 {
+    let far = WINDOW - near.to_u64()
+    let length = (copy >> LONG).to_u64()
+    if length == KNOWN_LENGTH || length == FEW_LENGTH || length == 8 { length = same_bytes(around, BEFORE + place, far, 8) }
+    let from = BEFORE + place - 32
+    let other = ~(std.simd.u8x32.load(around, from) == std.simd.u8x32.load(around, from - far)).bitmask()
+    let same = std.num.min(other.leading_zeros().to_u64(), at + place - far)
+    // The length has to fit, and past the longest one it doesn't matter.
+    std.num.min(length, LONGEST).to_u16() << LONG | if same == 32 { UNKNOWN + 32 } else { same.to_u16() }
+}
+
+/// One walk along the plan of a piece: where it is, and how many tokens it has made.
+@derive(Copy)
+priv struct Follower {
+    piece: u64
+    /// The lane of the piece in the rows.
+    lane: u64
+    /// Where its bytes are.
+    start: u64
+    end: u64
+    at: u64
+    made: u64
+}
+
+/// The step from the place `at` of the piece that has that lane, with how long it is from bit 16 on.
+@inline(always)
+@overflow(wrap)
+priv fn step_at(steps: [u16; 16384], lengths: [u16; 16384], around: [u8], start: u64, at: u64, lane: u64) -> u32 {
+    let place = at & (LONG_PIECE - 1)
+    let i = place * 16 + (lane & 15)
+    let length = lengths[i].to_u32()
+    let byte = around[start + place].to_u32()
+    // Not a choice: it would be guessed, and wrong.
+    steps[i].to_u32() | byte & (length - 1 >> 9) | length << 16
+}
+
+/// How many places a step is.
+@inline(always)
+priv fn length_of_step(step: u32) -> u64 { std.num.max((step >> 16).to_u64(), 1) }
+
+@inline(always)
+@overflow(wrap)
+priv fn Follower.step(mut f: Follower, steps: [u16; 16384], lengths: [u16; 16384], around: [u8], mut walked: [u32; 16384]) {
+    let step = step_at(steps, lengths, around, f.start, f.at, f.lane)
+    walked[(f.piece & 15) * LONG_PIECE + (f.made & (LONG_PIECE - 1))] = step
+    f.made += 1
+    f.at += length_of_step(step)
+}
+
+/// Follows the plan of four pieces at once, each one from its start: a walk alone would be all the time waiting for where it goes.
+/// Each piece ends at the place `size` of the part, if that is in it.
+@inline(never)
+@overflow(wrap)
+priv fn walk_four(around: [u8], piece: u64, size: u64, from: u64, mut r: Rows) -> [Follower; 4] {
+    let all = [Follower { piece: 0, lane: 0, start: 0, end: 0, at: 0, made: 0 }; 4]
+    for i in 0..4u64 {
+        let start = (from + i) * piece
+        all[i] = Follower { piece: from + i, lane: lane_of(from + i), start: BEFORE + start, end: std.num.min(std.num.max(size, start) - start, piece), at: 0, made: 0 }
+    }
+    let (a, b, c, d) = (all[0], all[1], all[2], all[3])
+    if a.at < a.end && b.at < b.end && c.at < c.end && d.at < d.end {
+        // With a way out between them, they aren't put in a vector, which here is slower.
+        loop {
+            a.step(r.steps, r.step_lengths, around, mut r.walked)
+            if a.at >= a.end { break }
+            b.step(r.steps, r.step_lengths, around, mut r.walked)
+            if b.at >= b.end { break }
+            c.step(r.steps, r.step_lengths, around, mut r.walked)
+            if c.at >= c.end { break }
+            d.step(r.steps, r.step_lengths, around, mut r.walked)
+            if d.at >= d.end { break }
+        }
+    }
+    while a.at < a.end { a.step(r.steps, r.step_lengths, around, mut r.walked) }
+    while b.at < b.end { b.step(r.steps, r.step_lengths, around, mut r.walked) }
+    while c.at < c.end { c.step(r.steps, r.step_lengths, around, mut r.walked) }
+    while d.at < d.end { d.step(r.steps, r.step_lengths, around, mut r.walked) }
+    [a, b, c, d]
+}
+
+/// Follows the plan from the place `done` on.
+@inline(never)
+@overflow(wrap)
+priv fn follow(
+    around: [u8], size: u64, left: u64, done: u64, piece: u64, mut r: Rows, mut tokens: [u32], start: u64,
+) -> (u64, u64) {
+    if piece > LONG_PIECE { return (done, start) }
+    let all = [
+        walk_four(around, piece, size, 0, mut r), walk_four(around, piece, size, 4, mut r), walk_four(around, piece, size, 8, mut r),
+        walk_four(around, piece, size, 12, mut r),
+    ]
+    let made = start
+    let at = done
+    for lane in 0..PIECES_OF_PART {
+        let f = all[lane >> 2 & 3][lane & 3]
+        // The last copy of the piece before ends after the start of this one. From there, step by step until the walk from the
+        // start is met. What follows is the same.
+        let met: u64 = 0
+        let i: u64 = 0
+        while at != met && at < f.end {
+            if at < met {
+                let step = step_at(r.steps, r.step_lengths, around, BEFORE + lane * piece, at, lane_of(lane))
+                tokens[made] = step
+                made += 1
+                at += length_of_step(step)
+            } else {
+                met += length_of_step(r.walked[lane * LONG_PIECE + (i & (LONG_PIECE - 1))])
+                i += 1
+            }
+        }
+        if at < f.end {
+            let rest = std.num.min(f.made, LONG_PIECE) - i
+            let _ = std.slice.copy_from(mut tokens[made..made + rest], r.walked[lane * LONG_PIECE + i..lane * LONG_PIECE + i + rest])
+            made += rest
+            at = f.at
+        }
+        at -= if f.end < piece { f.end } else { piece }
+        if f.end < piece { break }
+    }
+    spell(mut tokens[start..made])
+    if size + at > left {
+        return (left - size, cut(around, left, size + at - left, mut tokens, made))
+    }
+    (at, made)
+}
+
+/// Makes tokens of the steps.
+@inline(never)
+@overflow(wrap)
+priv fn spell(mut steps: [u32]) {
+    let i: u64 = 0
+    while i + 8 <= steps.len() {
+        std.simd.u32x8.store_slice(tokens_of(std.simd.u32x8.load_slice(steps, i)), mut steps, i)
+        i += 8
+    }
+    let end = steps.len()
+    let last = [0u32; 8]
+    let _ = std.slice.copy_from(mut last[0..end - i], steps[i..end])
+    let last = std.simd.u32x8.to_array(tokens_of(std.simd.u32x8.from_array(last)))
+    let _ = std.slice.copy_from(mut steps[i..end], last[0..end - i])
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn tokens_of(step: simd<u32, 8>) -> simd<u32, 8> {
+    let length = step >> std.simd.u32x8.splat(16)
+    let copy = (tag_of(step) & std.simd.u32x8.splat(~PAIR)) + length + std.simd.u32x8.splat(COPY)
+    std.simd.u32x8.select(length == std.simd.u32x8.splat(0), step, copy)
+}
+
+/// The tokens of the copies that are so near, without their length, but with all the bits of the distance.
+@inline(always)
+@overflow(wrap)
+fn tag_of(near: simd<u32, 8>) -> simd<u32, 8> {
+    let back = ~near & std.simd.u32x8.splat(NEAREST)
+    // In a float, the exponent and the first bit of the rest are twice the logarithm plus one half of it: the symbol. That of 1 is
+    // another one.
+    let twice = as_float(back + back + std.simd.u32x8.splat(1)) >> std.simd.u32x8.splat(22)
+    let symbol = std.simd.u32x8.max(twice, std.simd.u32x8.splat(256)) - std.simd.u32x8.splat(255)
+    (symbol << std.simd.u32x8.splat(24)) + (back << std.simd.u32x8.splat(9))
+}

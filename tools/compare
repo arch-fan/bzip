@@ -1,0 +1,24 @@
+#!/bin/sh
+# Measures this library and the others (compare/main.blood), and leaves it in target/compare/NAME.txt:
+#   compare [--reserved] fast|slow [SET]...   on one core of that kind, reserved for it (tools/reserve-core)
+#   compare threads                           with all the threads
+# What tools/compare-apart has measured already is not measured again, while the programs and the files that it was measured with are the same.
+# Where other programs run too, times change several times over. If the core can't be reserved it says so and goes on, or fails with --reserved.
+set -eu
+cd "$(dirname "$0")/.."
+must=
+if [ "${1-}" = --reserved ]; then must=1; shift; fi
+name=${1:-fast}
+[ $# = 0 ] || shift
+if [ "$name" = threads ]; then exec target/compare/compare --threads; fi
+if ! core=$(tools/reserve-core "$name" $$); then
+  if [ -z "$core" ] || [ -n "$must" ]; then echo "compare: nothing was measured" >&2; exit 1; fi
+  echo "compare: other programs can use core $core too, and make the times longer" >&2
+fi
+apart=target/compare/apart-$name
+if [ -e "$apart.txt" ] && ! sha256sum --check --status "$apart.sums"; then
+  echo "compare: what was measured apart is of other programs or other files, and is measured again" >&2
+  rm "$apart.txt" "$apart.sums"
+fi
+if command -v taskset >/dev/null; then exec taskset -c "$core" target/compare/compare --measure "$name" "$@"; fi
+exec target/compare/compare --measure "$name" "$@"

@@ -1,0 +1,561 @@
+/// A stretch of a stream that is decoded before what comes before it: what its copies bring from there is marked, to be put in its place
+/// when it is known.
+///
+/// The marks, and that they end when a whole window has none, are from rapidgzip: see LICENSE.rapidgzip. It has numbers of 16 bits where
+/// this has two planes of bytes: what has no mark is as it has to be from the start.
+namespace bzip.inflate
+
+/// Steps where nothing is known of the window. The bytes go where they do in [[run_with]], and [[APART]] bytes after each one, its mark: 0
+/// if the byte is that, or 128 and the upper bits of the place in the window where it is, whose lower bits are in the byte.
+@inline(never)
+@overflow(wrap)
+priv fn run_marked<B: Bits>(input: [u8], mut dst: [u8], size: u64, table: [u8], mut p: Place) {
+    let bits = B.count()
+    if input.len() < 8 || bits > 12 || table.len() < table_size(bits) || size > APART || size < ROOM || p.pos > size { return }
+    if dst.len() < APART + size { return }
+    let in_end = input.len() - 8
+    let out_end = size - ROOM
+    let pos = p.pos.to_u32()
+    let at = p.bit >> 3
+    if at >= in_end { return }
+    let buffer = std.bytes.load_u64_le(input, at) >> (p.bit & 7)
+    let count = 56 - (p.bit & 7)
+    at += 7
+    let i = low(buffer, bits)
+    let take = table[TAKES + i].to_u64()
+    while at <= in_end && pos.to_u64() <= out_end {
+        let had = count
+        let word = buffer | std.bytes.load_u64_le(input, at) << count
+        at += (63 ^ count) >> 3
+        count |= 56
+        if had < bits {
+            i = low(word, bits)
+            take = table[TAKES + i].to_u64()
+        }
+        buffer = word
+        if take < LONE {
+            let next = word >> take
+            let j = low(next, bits)
+            let more = table[TAKES + j].to_u64()
+            let s = steps_at(bits) + i * STEP
+            let here = pos.to_u64()
+            let far = far_of(table, s, word, take)
+            if far > here + AHEAD { break }
+            count -= take
+            put_marked(mut dst[0..size], here, far, std.bytes.load_u16_le(table, s), count_of(table, s))
+            put_marked(mut dst[APART..APART + size], here, far, 0, count_of(table, s))
+            pos = (here + table[s + SIZE].to_u64()).to_u32()
+            buffer = next
+            i = j
+            take = more
+            if take >= LONE { continue }
+
+            buffer = next >> take
+            i = low(buffer, bits)
+            more = table[TAKES + i].to_u64()
+            s = steps_at(bits) + j * STEP
+            here = pos.to_u64()
+            far = far_of(table, s, next, take)
+            if far > here + AHEAD { buffer = next; break }
+            count -= take
+            put_marked(mut dst[0..size], here, far, std.bytes.load_u16_le(table, s), count_of(table, s))
+            put_marked(mut dst[APART..APART + size], here, far, 0, count_of(table, s))
+            pos = (here + table[s + SIZE].to_u64()).to_u32()
+            take = more
+        } else {
+            if take >= OTHER { break }
+            take -= LONE
+            let length = value(table, steps_at(bits) + i * STEP, word, take) & 511
+            word >>= take
+            let j = low(word, far_bits(bits))
+            let more = table[fars_at(bits) + j].to_u64()
+            let far = value(table, far_steps_at(bits) + j * STEP, word, more)
+            if more >= OTHER || far > pos.to_u64() { break }
+            count -= take + more
+            buffer = word >> more
+            long(mut dst[0..size], pos, far, length)
+            long(mut dst[APART..APART + size], pos, far, length)
+            pos = (pos.to_u64() + length).to_u32()
+            i = low(buffer, bits)
+            // As in [[run_with]].
+            take = std.bytes.load_u16_le(table, TAKES + i).to_u64() & 255
+        }
+    }
+    p = Place { bit: at * 8 - count, pos: pos.to_u64() }
+}
+
+/// Up to two literals, and a copy after them. The marks, which are apart, go in the same way.
+@inline(always)
+@overflow(wrap)
+priv fn put_marked(mut dst: [u8], here: u64, far: u64, literals: u16, count: u64)
+    requires here + AHEAD + SMALL_ROOM <= dst.len() && far <= here + AHEAD && count < 4
+{
+    std.bytes.store_u16_le_slice(mut dst, here, literals)
+    std.simd.u8x32.store(std.simd.u8x32.load(dst, here + AHEAD - far), mut dst, here + count)
+}
+
+/// One symbol, or a copy, of any code: where that loop cannot go.
+@inline(never)
+@overflow(wrap)
+priv fn step_marked(input: [u8], mut dst: [u8], t: Tables, mut p: Place) -> Answer {
+    let left = input.len() * 8 - p.bit
+    let word = bits_at(input, p.bit)
+    let .Some((symbol, bits)) = t.literals.find(word) else { return if left < 15 { .NoInput } else { .Wrong } }
+    if bits > left { return .NoInput }
+    if symbol < 256 {
+        dst[p.pos] = symbol.to_u8()
+        dst[p.pos + APART] = 0
+        p.pos += 1
+        p.bit += bits
+        return .GoOn
+    }
+    if symbol == 256 {
+        p.bit += bits
+        return .Last
+    }
+    if symbol > 285 { return .Wrong }
+    let takes = bits + LENGTH_EXTRA[symbol - 257].to_u64()
+    let length = LENGTH_BASE[symbol - 257].to_u64() + (low(word, takes) >> bits)
+    let after = bits_at(input, p.bit + takes)
+    let .Some((far_symbol, far_bits)) = t.fars.find(after) else { return if left < takes + 15 { .NoInput } else { .Wrong } }
+    if far_symbol > 29 { return if takes + far_bits > left { .NoInput } else { .Wrong } }
+    let more = far_bits + FAR_EXTRA[far_symbol].to_u64()
+    let far = FAR_BASE[far_symbol].to_u64() + (low(after, more) >> far_bits)
+    if takes + more > left { return .NoInput }
+    if far > p.pos { return .Wrong }
+    copy(mut dst, p.pos, far, length)
+    copy(mut dst, p.pos + APART, far, length)
+    p.pos += length
+    p.bit += takes + more
+    .GoOn
+}
+
+/// The end of a file, in a strip: how many of its bytes come before, and its trailer.
+@derive(Copy)
+struct FileEnd { size: u64, trailer: [u8; 8] }
+
+/// What is in the input as it is in the output: how many bytes of the strip come before, in which one of its inputs it is, where, and how
+/// many bytes it has.
+@derive(Copy)
+priv struct Raw { at: u64, input: u64, from: u64, size: u64 }
+
+/// Why a strip does not go on.
+@derive(Copy)
+enum Stop {
+    /// Another one can start here.
+    AtStart(Start)
+    /// It is full.
+    NoRoom
+    /// The input has ended, as it has to.
+    AtEnd
+    /// The input has ended, and it is not whole.
+    NoInput
+    /// Nobody needs it any more.
+    Unneeded
+}
+
+struct Strip {
+    inflater: Inflater
+    /// A window and, after it, what has been decoded. The marks of all that are [[APART]] bytes after, while there are any.
+    bytes: Vec<u8>
+    /// The next bit of the input, and where the next byte goes.
+    place: Place
+    /// Where the file that is being decoded starts, or what is known of it: no copy comes from before.
+    base: u64
+    /// How far it can go.
+    end: u64
+    /// Where the last mark ends, up to where that has been looked at, and whether there can be more.
+    marked: u64
+    seen: u64
+    is_marked: bool
+    /// Whether its window has the mark of each place.
+    has_places: bool
+    /// Whether what comes is the header of a file, and whether there was one before it.
+    is_between: bool
+    has_files: bool
+    ends: Vec<FileEnd>
+    /// What is not in `bytes`, because it can be written from the input, and how many of these are there if they are in the window.
+    raws: Vec<Raw>
+    copied: u64
+    /// How many inputs came before this one.
+    inputs: u64
+}
+
+/// With less than this, a block without compression is copied as what comes from any other one.
+priv const FEW: u64 = 4096
+
+/// The most that a strip has.
+const LONGEST_STRIP: u64 = 4 << 20
+
+/// The same of one with nothing else to wait for: with what is before it, it fits in the cache of a core.
+priv const LONGEST_NEXT: u64 = 1 << 20
+
+/// How many bytes there are for that.
+priv const FULL: u64 = WINDOW + LONGEST_STRIP + ROOM
+
+/// How far the mark of a byte is from it. It is not a whole number of pages: the core takes what was written that far for the same place.
+priv const APART: u64 = WINDOW + LONGEST_STRIP + 2048
+
+fn Strip.new() -> Strip {
+    Strip {
+        inflater: Inflater.new(), bytes: Vec.filled(APART + FULL, 0), place: Place {}, base: 0, end: FULL, marked: 0, seen: 0, is_marked: false,
+        has_places: false, is_between: false, has_files: false, ends: [], raws: [], copied: 0, inputs: 0,
+    }
+}
+
+/// How many bytes it has.
+fn Strip.size(s: Strip) -> u64 { s.place.pos - WINDOW }
+
+/// Leaves it as if nothing had been decoded, to go on from `bit`.
+priv fn clear(mut s: Strip, bit: u64) {
+    s.place = Place { bit, pos: WINDOW }
+    s.marked = WINDOW
+    s.seen = WINDOW
+    s.is_between = false
+    s.has_files = true
+    s.end = FULL
+    s.ends.clear()
+    s.raws.clear()
+    s.copied = 0
+    s.inputs = 0
+}
+
+/// What [[Strip.find_start]] answers: where it can start, or up to where it cannot.
+@derive(Copy)
+enum Search { At(Start), NotBefore(u64) }
+
+/// Leaves it at the first place from the bit `from` to `to` where it can start without what comes before, if it is near `from`.
+fn Strip.find_start(mut s: Strip, input: [u8], format: bzip.Format, from: u64, to: u64) -> Search {
+    match s.inflater.find_start(input, format, from, to) {
+        .Nothing(bit) => .NotBefore(bit)
+        .Block(start, body) => {
+            clear(mut s, body)
+            s.is_marked = start.kind != .File
+            s.base = if s.is_marked { 0 } else { WINDOW }
+            .At(start)
+        }
+    }
+}
+
+/// Goes on up to the first place that another thread can start at, of those from the bit `limit` on. It leaves it if `passed` gets over `index`.
+/// If `is_whole`, there is nothing after `input`.
+@overflow(wrap)
+fn Strip.go(
+    mut s: Strip, input: [u8], is_whole: bool, format: bzip.Format, limit: u64, passed: std.sync.Atomic<u64>, index: u64,
+) -> Stop fails { bzip.Error } {
+    let none = Sum.new(.None)
+    loop {
+        if passed.load(.Relaxed) > index { return .Unneeded }
+        if s.is_between {
+            let at = s.place.bit >> 3
+            // Some programs fill with zeros up to the size of a block.
+            while s.has_files && at < input.len() && input[at] == 0 { at += 1 }
+            s.place.bit = at * 8
+            if at == input.len() && s.has_files { return if is_whole { .AtEnd } else { .NoInput } }
+            if s.place.bit >= limit { return .AtStart(Start { bit: s.place.bit, kind: .File }) }
+            let names = bzip.frame.Names {}
+            let .Some(body) = bzip.frame.read_header(input, at, format, mut names)? else { return no_more(is_whole)? }
+            s.open_file(body * 8)
+        }
+        if s.inflater.stage == .End {
+            let at = s.place.bit + 7 >> 3
+            if input.len() - at < bzip.frame.trailer_size(format) { return no_more(is_whole)? }
+            s.end_file(input, at, format)
+            if format != .Gzip { return .AtEnd }
+            continue
+        }
+        if s.inflater.stage == .Header {
+            if s.place.bit + 3 > input.len() * 8 { return no_more(is_whole)? }
+            if start_of(input, s.place.bit, bits_at(input, s.place.bit) & 7) is .Some(start) {
+                if start.bit >= limit { return .AtStart(start) }
+            }
+            if !s.inflater.open_block(input, mut s.place)? { return no_more(is_whole)? }
+        }
+        if s.inflater.stage == .Codes {
+            if s.is_marked && !s.has_places { s.put_places() }
+            s.copy_window(input)
+        }
+        // The block before can end where there is no room for what a step writes.
+        if !s.has_room() { return .NoRoom }
+        let need = if s.inflater.stage == .Stored && s.inflater.left >= FEW { s.take_raw(input) } else if s.is_marked { s.go_marked(input)? } else {
+            let dst = s.bytes.view_of_mut()
+            s.place.pos -= s.base
+            defer s.place.pos += s.base
+            s.inflater.go_on(input, mut dst[s.base..s.end], mut s.place, mut none)?
+        }
+        if need == .Input { return no_more(is_whole)? }
+        if need == .Room && !s.has_room() { return .NoRoom }
+    }
+}
+
+/// What it stops for where the input is over and something is missing.
+priv fn no_more(is_whole: bool) -> Stop fails { bzip.Error } {
+    if is_whole { fail bzip.Error.Truncated }
+    .NoInput
+}
+
+/// Goes on from the first block of a file, which is at `bit`.
+fn Strip.open_file(mut s: Strip, bit: u64) {
+    s.place.bit = bit
+    s.is_between = false
+    s.inflater.restart()
+}
+
+/// Goes on in the next input, which starts at the byte `size` of this one.
+@overflow(wrap)
+fn Strip.move_on(mut s: Strip, input: [u8], size: u64) {
+    s.copy_window(input)
+    s.place.bit -= size * 8
+    s.inputs += 1
+}
+
+/// Leaves each byte of its window as the mark of its place.
+@overflow(wrap)
+priv fn Strip.put_places(mut s: Strip) {
+    for i in 0..WINDOW {
+        s.bytes[i] = i.to_u8()
+        s.bytes[i + APART] = (128 | i >> 8).to_u8()
+    }
+    s.has_places = true
+}
+
+/// Takes what is left of a block without compression, without copying it.
+@overflow(wrap)
+priv fn Strip.take_raw(mut s: Strip, input: [u8]) -> Need {
+    let from = s.place.bit >> 3
+    let size = std.num.min(s.inflater.left, std.num.min(input.len() - from, s.end - ROOM - s.place.pos))
+    s.raws.push(Raw { at: s.size(), input: s.inputs, from, size })
+    s.place.bit += size * 8
+    s.place.pos += size
+    // None of it has a mark.
+    s.seen = s.place.pos
+    if s.is_marked { s.look_for_marks() }
+    s.inflater.left -= size
+    if s.inflater.left > 0 { return if from + size == input.len() { .Input } else { .Room } }
+    s.inflater.stage = if s.inflater.last { .End } else { .Header }
+    .Nothing
+}
+
+/// Copies what the next copies can bring of what is not in `bytes`.
+@overflow(wrap)
+priv fn Strip.copy_window(mut s: Strip, input: [u8]) {
+    let i = s.raws.len()
+    while i > s.copied {
+        i -= 1
+        let raw = s.raws[i]
+        let end = WINDOW + raw.at + raw.size
+        if end + WINDOW <= s.place.pos { break }
+        let at = std.num.max(WINDOW + raw.at, s.place.pos - WINDOW)
+        let from = raw.from + raw.size - (end - at)
+        let bytes = s.bytes.view_of_mut()
+        let _ = std.slice.copy_from(mut bytes[at..end], input[from..raw.from + raw.size])
+        if s.is_marked { std.slice.fill(mut bytes[at + APART..end + APART], 0) }
+    }
+    s.copied = s.raws.len()
+}
+
+priv fn Strip.has_room(s: Strip) -> bool { s.place.pos + ROOM < s.end }
+
+/// Passes the end of a file, whose trailer is at the byte `at`.
+@overflow(wrap)
+priv fn Strip.end_file(mut s: Strip, input: [u8], at: u64, format: bzip.Format) {
+    let size = bzip.frame.trailer_size(format)
+    let trailer = [0u8; 8]
+    let _ = std.slice.copy_from(mut trailer[0..size], input[at..at + size])
+    s.ends.push(FileEnd { size: s.size(), trailer })
+    s.place.bit = (at + size) * 8
+    s.is_between = true
+    s.has_files = true
+    s.is_marked = false
+    s.base = s.place.pos
+}
+
+/// The rest of the block, with marks. It answers that there is no room to look at whether there are any left.
+@overflow(wrap)
+priv fn Strip.go_marked(mut s: Strip, input: [u8]) -> Need fails { bzip.Error } {
+    let start = s.place.pos - WINDOW
+    let end = std.num.min(FULL, s.place.pos + AT_A_TIME + ROOM)
+    let p = Place { bit: s.place.bit, pos: WINDOW }
+    let bytes = s.bytes.view_of_mut()
+    let need: Need = .Nothing
+    if s.inflater.stage == .Stored {
+        let from = p.bit >> 3
+        let n = std.num.min(s.inflater.left, std.num.min(input.len() - from, end - ROOM - s.place.pos))
+        let _ = std.slice.copy_from(mut bytes[s.place.pos..s.place.pos + n], input[from..from + n])
+        std.slice.fill(mut bytes[s.place.pos + APART..s.place.pos + APART + n], 0)
+        p.bit += n * 8
+        p.pos += n
+        s.inflater.left -= n
+        if s.inflater.left > 0 { need = if from + n == input.len() { .Input } else { .Room } }
+    } else {
+        s.inflater.tables.set_nowhere(NOWHERE)
+        loop {
+            match s.inflater.tables.bits {
+                12 => run_marked<Twelve>(input, mut bytes[start..APART + end], end - start, s.inflater.tables.table, mut p)
+                11 => run_marked<Eleven>(input, mut bytes[start..APART + end], end - start, s.inflater.tables.table, mut p)
+                10 => run_marked<Ten>(input, mut bytes[start..APART + end], end - start, s.inflater.tables.table, mut p)
+                _ => run_marked<Nine>(input, mut bytes[start..APART + end], end - start, s.inflater.tables.table, mut p)
+            }
+            if p.pos + ROOM > end - start { need = .Room; break }
+            match step_marked(input, mut bytes[start..APART + end], s.inflater.tables, mut p) {
+                .GoOn => {}
+                .Last => break
+                .NoInput => { need = .Input; break }
+                .NoRoom | .Wrong => fail bzip.Error.Corrupt
+            }
+        }
+    }
+    s.place = Place { bit: p.bit, pos: start + p.pos }
+    if need == .Nothing { s.inflater.stage = if s.inflater.last { .End } else { .Header } }
+    s.look_for_marks()
+    need
+}
+
+/// After a whole window without marks there are no more.
+@overflow(wrap)
+priv fn Strip.look_for_marks(mut s: Strip) {
+    let at = s.place.pos
+    let none = std.simd.u8x32.splat(0)
+    while at > s.seen {
+        // What comes before is seen already, and so it is for the last ones, which are past a mark or have none.
+        at = std.num.max(at - 32, s.seen)
+        let found = (std.simd.u8x32.load(s.bytes, at + APART) != none).bitmask() & ((1u64 << std.num.min(s.place.pos - at, 32)) - 1).to_u32()
+        if found != 0 {
+            s.marked = at + 32 - found.leading_zeros().to_u64()
+            break
+        }
+    }
+    s.seen = s.place.pos
+    if s.place.pos - s.marked >= WINDOW { s.is_marked = false }
+}
+
+/// To go on, with [[Strip.go]], from a bit where all that comes before is known: the last `known` bytes of `before` are the window, and the
+/// inflater is as it was left there. Or it is the header of a file, which can come after others.
+@overflow(wrap)
+fn Strip.follow(mut s: Strip, bit: u64, is_file: bool, before: [u8], known: u64) {
+    clear(mut s, bit)
+    s.is_between = is_file
+    s.end = WINDOW + LONGEST_NEXT + ROOM
+    s.is_marked = false
+    s.has_places = false
+    s.base = WINDOW - known
+    let bytes = s.bytes.view_of_mut()
+    let _ = std.slice.copy_from(mut bytes[s.base..WINDOW], before[before.len() - known..])
+}
+
+/// Whether it is right after `known` bytes of the same file. With less than a window before, a copy of it can be of what there is not.
+fn Strip.can_follow(s: Strip, known: u64) -> bool { known == WINDOW || s.marked == WINDOW }
+
+/// How many bytes are known, a window at most, of the file that is being decoded where the strip ends, if `known` were where it started.
+@overflow(wrap)
+fn Strip.known_after(s: Strip, known: u64) -> u64 {
+    std.num.min(if s.ends.is_empty() { known + s.size() } else { s.place.pos - s.base }, WINDOW)
+}
+
+/// Every byte by what a strip says of it, for a strip that starts a stream: the upper half is the window before, and the start is each byte
+/// without a mark.
+fn new_places() -> Vec<u8> {
+    let all = Vec.filled(2 * WINDOW, 0u8)
+    for i in 0..256u64 { all[i] = i.to_u8() }
+    all
+}
+
+/// How many bytes are paired with their marks at once.
+priv const PAIRED: u64 = 512
+
+/// Puts each byte and its mark together, as a number of 16 bits, or answers that there are no marks. It is a function apart for the
+/// compiler not to take the numbers out of the vectors one by one, which is slower than from memory.
+@inline(never)
+@overflow(wrap)
+priv fn pair_up(bytes: [u8], marks: [u8], mut pairs: [u8; 1024]) -> bool {
+    if bytes.len() != PAIRED || marks.len() != PAIRED { return false }
+    let all = std.simd.u8x32.splat(0)
+    for i in 0..PAIRED / 32 { all |= std.simd.u8x32.load(marks, i * 32) }
+    if (all == std.simd.u8x32.splat(0)).all() { return false }
+    for i in 0..PAIRED / 16 {
+        let upper = std.simd.i16x16.widen_u8(std.simd.u8x16.load(marks, i * 16)) << 8
+        std.simd.i16x16.store(upper | std.simd.i16x16.widen_u8(std.simd.u8x16.load(bytes, i * 16)), mut pairs, i * 32)
+    }
+    true
+}
+
+/// What there is in `places` for each pair. That it looks each time at whether there is another one is for the compiler to leave it as it is.
+@inline(always)
+@overflow(wrap)
+priv fn look_up(pairs: [u8], places: [u8], mut out: [u8])
+    requires places.len() == 2 * WINDOW
+{
+    let at: u64 = 0
+    while at + 8 <= out.len() {
+        let four = std.bytes.load_u64_le(pairs, at * 2)
+        let more = std.bytes.load_u64_le(pairs, at * 2 + 8)
+        out[at] = places[four & 0xffff]
+        out[at + 1] = places[four >> 16 & 0xffff]
+        out[at + 2] = places[four >> 32 & 0xffff]
+        out[at + 3] = places[four >> 48]
+        out[at + 4] = places[more & 0xffff]
+        out[at + 5] = places[more >> 16 & 0xffff]
+        out[at + 6] = places[more >> 32 & 0xffff]
+        out[at + 7] = places[more >> 48]
+        at += 8
+    }
+}
+
+/// Writes to `out` the bytes from `from` on, whose marks are looked up in `places`. What there is only in the input, `copy` brings from
+/// there: in which one of them it is, and where.
+@overflow(wrap)
+fn Strip.write(s: Strip, from: u64, places: [u8], mut out: [u8], copy: (u64, u64, mut [u8]) -> ()) {
+    let next = s.raws.view_of().partition_point(|raw| raw.at + raw.size <= from)
+    let done: u64 = 0
+    while done < out.len() {
+        let at = from + done
+        let end = out.len()
+        if next == s.raws.len() || s.raws[next].at > at {
+            if next < s.raws.len() { end = std.num.min(end, s.raws[next].at - from) }
+            s.write_made(at, places, mut out[done..end])
+        } else {
+            let raw = s.raws[next]
+            end = std.num.min(end, raw.at + raw.size - from)
+            let start = raw.from + (at - raw.at)
+            copy(raw.input, start, mut out[done..end])
+            next += 1
+        }
+        done = end
+    }
+}
+
+/// The same with what is in `bytes`.
+@inline(never)
+@overflow(wrap)
+priv fn Strip.write_made(s: Strip, from: u64, places: [u8], mut out: [u8]) {
+    let at = WINDOW + from
+    let marked = if s.marked > at { std.num.min(s.marked - at, out.len()) } else { 0 }
+    let done: u64 = 0
+    if places.len() != 2 * WINDOW { return }
+    let bytes = s.bytes.view_of()[at..at + out.len()]
+    let marks = s.bytes.view_of()[at + APART..at + APART + out.len()]
+    let pairs = [0u8; 1024]
+    while done < marked {
+        // What comes after the last mark can have those of what was there before.
+        if done + PAIRED > marked {
+            out[done] = places[bytes[done].to_u64() | marks[done].to_u64() << 8]
+            done += 1
+            continue
+        }
+        if pair_up(bytes[done..done + PAIRED], marks[done..done + PAIRED], mut pairs) {
+            look_up(pairs[0..], places, mut out[done..done + PAIRED])
+        } else { let _ = std.slice.copy_from(mut out[done..done + PAIRED], bytes[done..done + PAIRED]) }
+        done += PAIRED
+    }
+    if done < out.len() { let _ = std.slice.copy_from(mut out[done..], bytes[done..]) }
+}
+
+/// The window after the strip, as [[Strip.write]] looks it up, if `before` is the one before it.
+@overflow(wrap)
+fn Strip.places_after(s: Strip, before: [u8], mut after: Vec<u8>, copy: (u64, u64, mut [u8]) -> ()) {
+    let size = s.size()
+    let new = std.num.min(size, WINDOW)
+    let all = after.view_of_mut()
+    let _ = std.slice.copy_from(mut all[WINDOW..2 * WINDOW - new], before[WINDOW + new..])
+    s.write(size - new, before, mut all[2 * WINDOW - new..], copy)
+}

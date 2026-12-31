@@ -1,0 +1,232 @@
+/// Who wins. Nothing here is known before it is measured: what the README says of this library comes from its rows.
+namespace compare
+
+/// With less than this part of difference nobody wins: the same program, measured twice, differs by about as much. docs/measuring.md says it too.
+const DRAW: f64 = 0.02
+
+/// What was measured in one way: on one kind of core, or with all the threads.
+struct Bench { name: str, title: str, sets: Vec<str>, rivals: Vec<Rival>, rows: Vec<Row> }
+
+/// Those that this library is compared with.
+fn Bench.others(b: Bench) -> Vec<Rival> { b.rivals.filter { r => r.who != "ours" && r.who != GIVEN && r.who != ONCE } }
+
+fn row_of(rows: Vec<Row>, set: str, who: str, level: str) -> Option<u64> {
+    for i in 0..rows.len() { if rows[i].set == set && rows[i].who == who && rows[i].level == level { return .Some(i) } }
+    .None
+}
+
+/// How many bytes the files of a set have, which is what comes out of opening them. The report starts by looking that they are there.
+fn size_of(rows: Vec<Row>, set: str) -> u64 { if row_of(rows, set, "ours", OPEN) is .Some(i) { rows[i].size } else { 1 } }
+
+/// In millions of bytes that aren't compressed.
+fn speed_of(rows: Vec<Row>, i: u64) -> f64 { size_of(rows, rows[i].set).to_f64() * 1000.0 / rows[i].ns.to_f64() }
+
+/// How much of the input a row leaves.
+fn part_of(rows: Vec<Row>, i: u64) -> f64 { rows[i].size.to_f64() * 100.0 / size_of(rows, rows[i].set).to_f64() }
+
+/// The fastest level of `who` that leaves no more than `size` bytes.
+fn fastest_of(rows: Vec<Row>, set: str, who: str, size: u64) -> Option<u64> {
+    let best: Option<u64> = .None
+    for i in 0..rows.len() {
+        if rows[i].set != set || rows[i].who != who || rows[i].level == OPEN || rows[i].size > size { continue }
+        let is_better = match best { .Some(b) => rows[i].ns < rows[b].ns, .None => true }
+        if is_better { best = .Some(i) }
+    }
+    best
+}
+
+/// How many times longer a row takes than this library: than the level that leaves no more, or to open the same. None if no level leaves so little.
+fn times_of(rows: Vec<Row>, i: u64) -> Option<f64> {
+    let own = if rows[i].level == OPEN { row_of(rows, rows[i].set, own_opener(rows[i].who), OPEN) } else { fastest_of(rows, rows[i].set, "ours", rows[i].size) }
+    if own is .Some(b) { .Some(rows[i].ns.to_f64() / rows[b].ns.to_f64()) } else { .None }
+}
+
+@derive(Copy, Eq)
+enum Outcome { Win, Draw, Loss }
+
+/// Whether that level leaves the bytes as they are. That of ISA-L compresses.
+fn is_stored(who: str, level: str) -> bool { level == "0" && who != "isa-l" }
+
+/// What it is for this library that another one takes so many times longer.
+fn outcome_of(times: Option<f64>) -> Outcome {
+    let .Some(x) = times else { return .Loss }
+    if x >= 1.0 + DRAW { .Win } else if x * (1.0 + DRAW) > 1.0 { .Draw } else { .Loss }
+}
+
+/// How many comparisons there are, how they end, and the names of those who win some.
+struct Tally { all: u64 = 0, wins: u64 = 0, draws: u64 = 0, winners: Vec<str> = [] }
+
+/// Adds those of a set of files: to compress, or to decompress.
+fn Tally.add(mut t: Tally, b: Bench, set: str, is_open: bool) {
+    for rival in b.others() {
+        for level in rival.levels.split(" ") {
+            if (level == OPEN) != is_open { continue }
+            let .Some(i) = row_of(b.rows, set, rival.who, level) else { continue }
+            t.all += 1
+            match outcome_of(times_of(b.rows, i)) {
+                .Win => t.wins += 1
+                .Draw => t.draws += 1
+                .Loss => if !t.winners.contains(rival.short()) { t.winners.push(rival.short()) }
+            }
+        }
+    }
+}
+
+/// Who wins, in one paragraph. `losses` is where the rest is told.
+fn verdict(cores: Vec<Bench>, together: Bench, losses: str) -> str {
+    let (alone, all) = (Tally {}, Tally {})
+    for is_open in [false, true] {
+        for core in cores { for set in core.sets { alone.add(core, set, is_open) } }
+        for set in together.sets { all.add(together, set, is_open) }
+    }
+    let text = "${score_of(alone, "With one thread")} ${score_of(all, "With all the threads")}"
+    if alone.wins + all.wins < alone.all + all.all { text.push(" [Where it does not win]($losses) has each one of those.") }
+    text
+}
+
+priv fn score_of(t: Tally, how: str) -> str {
+    if t.wins == t.all { return "**$how, it wins all of its ${t.all} comparisons.**" }
+    let losses = t.all - t.wins - t.draws
+    let parts: Vec<str> = ["**$how, it wins ${t.wins} of ${t.all} comparisons**"]
+    if t.draws > 0 { parts.push("draws ${t.draws}") }
+    if losses > 0 { parts.push("loses $losses, to ${listed(t.winners)}") }
+    "${listed(parts)}."
+}
+
+/// `a`, `a and b`, `a, b and c`.
+fn listed(names: Vec<str>) -> str {
+    if names.len() < 2 { return std.text.join(names, "") }
+    let last = names.len() - 1
+    "${std.text.join(names[..last].to_vec(), ", ")} and ${names[last]}"
+}
+
+/// A library in a race, where only the speed counts: with which level, if it compresses, how much of the input it leaves, and how many times longer it
+/// takes than this one.
+struct Racer { name: str, level: str, left: f64, ns: u64, speed: f64, times: f64, is_ours: bool }
+
+/// The place of each one, for whoever does not see the chart. The fastest one goes first.
+fn podium(racers: Vec<Racer>) -> str {
+    let places: Vec<str> = []
+    for r in racers {
+        let level = if r.level.is_empty() { "" } else { " at level ${r.level}" }
+        let times = if r.is_ours { "" } else { ", ${times_text(r.times)}" }
+        places.push("${r.name}$level, ${decimals_of_speed(r.speed)} MB/s$times")
+    }
+    std.text.join(places, "; ")
+}
+
+/// The fastest one goes first.
+priv fn sorted(move racers: Vec<Racer>) -> Vec<Racer> {
+    racers.sort_by { a, b => a.ns.cmp(b.ns) }
+    racers
+}
+
+/// The one that is in the row `i`, against the row `own` of this library.
+priv fn racer_of(b: Bench, name: str, i: u64, own: u64) -> Racer {
+    let r = b.rows[i]
+    let level = if r.level == OPEN { "" } else { r.level }
+    Racer {
+        name: name.clone(), level: level.clone(), left: part_of(b.rows, i), ns: r.ns, speed: speed_of(b.rows, i),
+        times: r.ns.to_f64() / b.rows[own].ns.to_f64(), is_ours: r.who == "ours" || r.who == GIVEN,
+    }
+}
+
+/// How fast each library opens a set.
+fn open_race(b: Bench, set: str) -> Vec<Racer> {
+    let racers: Vec<Racer> = []
+    for rival in b.rivals {
+        let .Some(i) = row_of(b.rows, set, rival.who, OPEN) else { continue }
+        let .Some(own) = row_of(b.rows, set, own_opener(rival.who), OPEN) else { continue }
+        // All at once, it does something else.
+        if rival.who == ONCE { continue }
+        let name = if rival.who == GIVEN { "bzip, file" } else if rival.who == "ours" && b.name == THREADS { "bzip, stream" } else { rival.short() }
+        racers.push(racer_of(b, name, i, own))
+    }
+    sorted(move racers)
+}
+
+/// How fast each library leaves no more than `size` bytes, with the level that it takes. Those that never do aren't here.
+fn pack_race(b: Bench, set: str, size: u64) -> Vec<Racer> {
+    let racers: Vec<Racer> = []
+    let .Some(own) = fastest_of(b.rows, set, "ours", size) else { return racers }
+    for rival in b.rivals {
+        let .Some(i) = fastest_of(b.rows, set, rival.who, size) else { continue }
+        racers.push(racer_of(b, rival.short(), i, own))
+    }
+    sorted(move racers)
+}
+
+/// The level at which those with several threads race: it is what pigz does by default.
+const TEAM_LEVEL: str = "6"
+
+/// How fast each one compresses at that level.
+fn team_race(b: Bench) -> Vec<Racer> {
+    let racers: Vec<Racer> = []
+    let .Some(own) = row_of(b.rows, TOGETHER, "ours", TEAM_LEVEL) else { return racers }
+    for rival in b.rivals {
+        let .Some(i) = row_of(b.rows, TOGETHER, rival.who, TEAM_LEVEL) else { continue }
+        if rival.who != ONCE { racers.push(racer_of(b, if rival.who == "ours" { "bzip" } else { rival.short() }, i, own)) }
+    }
+    sorted(move racers)
+}
+
+/// The comparisons of a kind that this library loses: with which files, to whom and by how much, and what it would take to win them.
+struct Loss { what: str, winners: Vec<Winner>, remedy: Remedy }
+
+/// Who wins, and how many times faster it is on each kind of core.
+struct Winner { name: str, times: Vec<str> }
+
+/// Whether it is Blood that lacks something, or this library.
+struct Remedy { is_of_blood: bool, text: str }
+
+/// Every loss that comes out of the rows, those of the same kind together.
+fn losses_in(benches: Vec<Bench>) -> Vec<Loss> {
+    let found: Vec<Loss> = []
+    for b in benches {
+        for set in b.sets {
+            for rival in b.others() {
+                for level in rival.levels.split(" ") {
+                    let .Some(i) = row_of(b.rows, set, rival.who, level) else { continue }
+                    let times = times_of(b.rows, i)
+                    if outcome_of(times) != .Loss { continue }
+                    let much = if times is .Some(x) { times_text(1.0 / x) } else { smaller_by(b.rows, i) }
+                    let what = kind_of(b, set, rival, level)
+                    add_loss(mut found, what, rival.short(), "$much on ${b.title}", remedy_of(b, set, rival, level))
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Level 0 is the same thing in all of them but ISA-L, and the others are not.
+priv fn kind_of(b: Bench, set: str, rival: Rival, level: str) -> str {
+    let what = if level == OPEN { "To decompress" } else if is_stored(rival.who, level) { "Level 0" } else { "Level $level of ${rival.short()}" }
+    if b.name == THREADS { "$what, with all the threads" } else { "$what, $set files" }
+}
+
+priv fn add_loss(mut found: Vec<Loss>, what: str, name: str, times: str, move remedy: Remedy) {
+    for i in 0..found.len() {
+        if found[i].what != what { continue }
+        for k in 0..found[i].winners.len() { if found[i].winners[k].name == name { found[i].winners[k].times.push(times.clone()); return } }
+        found[i].winners.push(Winner { name: name.clone(), times: [times.clone()] })
+        return
+    }
+    found.push(Loss { what: what.clone(), winners: [Winner { name: name.clone(), times: [times.clone()] }], remedy })
+}
+
+/// What is known of each kind of loss. It is only written if one comes out of the rows.
+priv fn remedy_of(b: Bench, set: str, rival: Rival, level: str) -> Remedy {
+    if !is_stored(rival.who, level) || b.name == THREADS { return Remedy { is_of_blood: false, text: "it has not been looked into yet." } }
+    if set == "small" {
+        // What takes long there is the CRC-32.
+        return Remedy {
+            is_of_blood: true, text: "the `crc32` of `std` takes 8 bytes in each cycle. With carry-less products of 256 bits, it would take 16.",
+        }
+    }
+    let copy = "most of it is the copy: in vectors it takes 11 % less than `memcpy` on a fast core, but 4 % more on a slow one, and what else there is is not known."
+    let sum = "About a quarter is the CRC-32, which would go in the same pass with carry-less products of vectors ([blood#3444]($ISSUES/3444))."
+    Remedy { is_of_blood: false, text: "$copy $sum" }
+}
+
+priv const ISSUES: str = "https://github.com/anomalyco/blood/issues"

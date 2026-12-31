@@ -1,0 +1,1024 @@
+/// A stream decompressed by several threads while it comes. It goes as in parallel/decompress.blood, but the input comes in loads, which are let
+/// go when nobody needs them any more, and what comes out goes away in order. How many of each there are at once only depends on how many
+/// threads there are.
+///
+/// What is at the front is decoded with all that comes before it, so that it ends where [[bzip.inflate.Stream]] would, with the same bytes and
+/// the same error.
+namespace bzip.pieces
+
+/// A part of the input, and after it the start of the next one, for what is between both to be whole in one of them.
+priv struct Load {
+    bytes: Vec<u8>
+    /// Where it starts in the input, and how many of its bytes are not of the next one.
+    from: u64
+    size: u64
+    is_last: bool
+    /// Where the strips start: after a flush if there is one, or in a block without compression.
+    has_flushes: bool
+    is_raw: bool
+}
+
+/// How many bytes of the next load each one has: more than any header of a block, any code and any trailer.
+priv const EXTRA: u64 = 8192
+
+/// How the input is shared out.
+@derive(Copy)
+struct Sizes {
+    /// The threads start after so many bytes with codes, or twice as many if they are few: with less, one of them takes less than they take to
+    /// start and to decode without what comes before.
+    enough: u64
+    /// How many bytes each load has of its own: at least, at most, and at most where almost nothing is compressed. None is longer than the
+    /// longest header that there can be.
+    shortest: u64
+    longest: u64
+    longest_raw: u64
+    /// How many bytes are expected to come out of each one, at most.
+    much: u64
+}
+
+const USUAL: Sizes = .{ enough: 2 << 20, shortest: 1 << 16, longest: 1 << 19, longest_raw: (1 << 20) - EXTRA, much: 1 << 20 }
+
+/// With fewer threads than these, what they gain takes longer to come.
+priv const MANY: u64 = 4
+
+/// Up to where in the input a flush is looked for, for others to be looked for.
+priv const FLUSHED: u64 = 2 << 20
+
+/// How many bytes of the input a block without compression takes at most.
+priv const LONGEST_RAW: u64 = 65540
+
+/// The longest header that a gzip file can have, as in [[bzip.inflate.Stream]].
+priv const LONGEST_HEADER: u64 = 1 << 20
+
+/// How many strips whoever is at the front leaves for the others to write before it writes too.
+priv const AHEAD: u64 = 4
+
+/// After more than so many loads without a start, the next one that is looked at is farther each time, up to so many of them.
+priv const FEW: u64 = 3
+priv const FAR: u64 = 32
+
+/// How many starts that are not one are tried in a load.
+priv const TRIES: u64 = 4
+
+/// How much is written before the sum of it is made.
+priv const NEAR: u64 = 16384
+
+/// How many bytes one thread by itself takes at a time, and after how many that come out it gives them.
+priv const SLICE: u64 = 1 << 16
+priv const GIVEN: u64 = 1 << 20
+
+/// What a load has, and what comes after it: in `whole`, if the input is all there.
+priv fn Load.view_in(load: Load, whole: [u8]) -> [u8] {
+    if whole.is_empty() { load.bytes.view_of() } else { whole[load.from..std.num.min(load.from + load.size + EXTRA, whole.len())] }
+}
+
+/// From which bit on the strip of a load starts.
+priv fn Load.start(load: Load, whole: [u8]) -> u64 {
+    let end = load.size * 8
+    if load.has_flushes && bzip.inflate.find_flush(load.view_in(whole), 0, end) is .Some(flush) { return flush }
+    if load.is_raw && bzip.inflate.find_raw(load.view_in(whole), 0, std.num.min(LONGEST_RAW * 8, end)) is .Some(raw) { return raw }
+    0
+}
+
+/// Why a strip does not go on, by the whole input.
+@derive(Copy)
+priv enum Stop {
+    /// Another one can start here.
+    AtStart(bzip.inflate.Start)
+    /// It is full, or what comes next is not here yet.
+    Inside { bit: u64 }
+    AtEnd
+    Unneeded
+    Failed(bzip.Error)
+}
+
+/// What there is of each load.
+priv enum Slot {
+    /// Nobody has it yet.
+    Untaken
+    /// Somebody looks for where to start in it.
+    Searched
+    /// Somebody is decoding it from there.
+    Taken(bzip.inflate.Start)
+    Decoded { start: bzip.inflate.Start, stop: Stop, strip: Box<bzip.inflate.Strip> }
+    /// Nothing can be started in it, or it is used already.
+    Empty
+}
+
+/// Where what is known for sure ends.
+@derive(Copy)
+priv enum Front {
+    /// Before a block, or before a file.
+    AtStart(bzip.inflate.Start)
+    /// Somewhere else, with the inflater as it is in [[Flow.inflater]].
+    Inside { bit: u64 }
+    /// Somebody is going on from there.
+    Taken
+    /// At the end of the input, or where it is wrong.
+    Over
+}
+
+/// A strip whose place is known.
+priv struct Placed {
+    strip: Box<bzip.inflate.Strip>
+    /// Which one it is of all that come out, and in which load it starts.
+    turn: u64
+    load: u64
+    /// Its bytes, by what the strip says of them.
+    places: Vec<u8>
+    /// What is wrong after it.
+    error: Option<bzip.Error>
+}
+
+/// How many bytes come one after another, and their checksum.
+@derive(Copy)
+priv struct Span { size: u64, sum: u32 }
+
+/// What a strip has, as it has to come out. There is a span before the end of each file, and one after the last end.
+priv struct Written {
+    bytes: Vec<u8>
+    spans: Vec<Span>
+    ends: Vec<bzip.inflate.FileEnd>
+    error: Option<bzip.Error>
+}
+
+/// What there is of each strip that has a place.
+priv enum Out {
+    /// Not written yet: it needs its loads, from this one on.
+    Waiting { load: u64 }
+    Ready(Written)
+}
+
+/// What all the threads share.
+priv struct Flow {
+    /// The loads that somebody can need, where each one starts, and what there is of it. The first one is number `base`.
+    loads: Vec<std.sync.Shared<Load>>
+    froms: Vec<u64>
+    slots: Vec<Slot>
+    base: u64
+    /// Where the next one starts, or whether there is none.
+    end: u64
+    is_ended: bool
+    /// The first one that nobody has, and the first one that is not behind the front.
+    next: u64
+    first: u64
+    front: Front
+    /// How much of the input comes before the front, the load where it was when somebody took it, and how many loads there have to be for it to
+    /// go on.
+    read: u64
+    taken: u64
+    needs: u64
+    /// It is here from when the threads start.
+    inflater: Vec<bzip.inflate.Inflater>
+    /// Whether the front is before the header of a file, and whether there has been one.
+    is_between: bool
+    has_files: bool
+    /// How many bytes come out before the front, and how many of them are known, a window at most.
+    made: u64
+    known: u64
+    places: Vec<u8>
+    placed: Vec<Placed>
+    /// What comes out next. The first one is number `first_out`.
+    outs: Vec<Out>
+    first_out: u64
+    /// Memory to use again.
+    spare: Vec<Box<bzip.inflate.Strip>>
+    spare_places: Vec<Vec<u8>>
+    spare_loads: Vec<Vec<u8>>
+    spare_outs: Vec<Vec<u8>>
+    /// How many strips there are, whoever has them.
+    strips: u64
+    most_loads: u64
+    most_outs: u64
+    /// In how many loads one after another there was nowhere to start.
+    misses: u64
+    /// How many threads wait for something to do, and whether whoever gives the input waits too.
+    waiting: u64
+    is_awaited: bool
+    is_closed: bool
+}
+
+struct OpenDesk {
+    format: bzip.Format
+    max_out: u64
+    sizes: Sizes
+    threads: u64
+    flow: std.sync.Mutex<Flow>
+    /// It is rung for the threads to start, once for each one that waits, and for whoever gives the input to go on.
+    start: std.sync.Semaphore
+    bell: std.sync.Semaphore
+    ready: std.sync.Semaphore
+    /// The loads before this one are not needed to start in them any more.
+    passed: std.sync.Atomic<u64>
+}
+
+/// What a thread does next.
+priv enum Job {
+    /// To write the strip that it has, with what it needs of the input.
+    Write { turn: u64, loads: Vec<std.sync.Shared<Load>> }
+    /// To decode in the strip that it has, from the first start of a load, without what comes before.
+    Apart { index: u64, load: std.sync.Shared<Load> }
+    /// The same from the front, which is at this bit of a load.
+    Next { index: u64, bit: u64, load: std.sync.Shared<Load> }
+    Wait
+    Leave
+}
+
+/// What it has done.
+@derive(Copy)
+priv enum Result {
+    Nothing
+    Written { turn: u64 }
+    Guessed { index: u64, found: Option<(bzip.inflate.Start, Stop)> }
+    Followed { stop: Stop, needs: u64 }
+}
+
+/// What a thread has in its hands. It is not in [[Job]], because what goes inside of an enum is copied when it is looked at.
+priv struct Hands {
+    placed: Vec<Placed>
+    strips: Vec<Box<bzip.inflate.Strip>>
+    written: Vec<Written>
+    places: Vec<Vec<u8>>
+    /// Where the next strip is written.
+    rooms: Vec<Vec<u8>>
+}
+
+/// How many strips there are at once. Those that wait for others before them are few, and each one is memory.
+priv fn most_strips(threads: u64) -> u64 { threads + (threads + 1) / 2 }
+
+@inline(never)
+priv fn new_flow(threads: u64) -> Flow {
+    Flow {
+        loads: Vec.new_linear(), froms: [], slots: [], base: 0, end: 0, is_ended: false, next: 0, first: 0,
+        front: .AtStart(bzip.inflate.Start { bit: 0, kind: .File }), read: 0, taken: 0, needs: 0, inflater: [],
+        is_between: false, has_files: false, made: 0, known: 0, places: [], placed: [], outs: [], first_out: 0,
+        spare: [], spare_places: [], spare_loads: [], spare_outs: [], strips: 0, most_loads: most_strips(threads) + 2, most_outs: threads + 1,
+        misses: 0, waiting: 0, is_awaited: false, is_closed: false,
+    }
+}
+
+fn OpenDesk.new(format: bzip.Format, max_out: u64, sizes: Sizes) -> OpenDesk needs { std.tasks.Tasks } {
+    let threads = std.num.min(std.tasks.Tasks.width(), MOST_THREADS)
+    OpenDesk {
+        format, max_out, sizes, threads, flow: std.sync.Mutex.new(new_flow(threads)), start: std.sync.Semaphore.new(0),
+        bell: std.sync.Semaphore.new(0), ready: std.sync.Semaphore.new(0), passed: std.sync.Atomic.new(0u64),
+    }
+}
+
+/// The threads, once there is something for them. All that this takes as `whole` is the input if it is all there, or nothing.
+fn OpenDesk.run(desk: OpenDesk, whole: [u8]) needs { std.tasks.Tasks } {
+    // One alone is given nothing, and where tasks run one after another, this one would wait for ever.
+    if desk.threads == 1 { return }
+    desk.start.acquire(1)
+    if desk.flow.with({ mut flow => flow.is_closed }) { return }
+    let _ = std.tasks.run_workers(desk.threads) { (_) -> () => desk.work(whole) }
+}
+
+/// Lets the threads go. What has not come out yet is lost.
+fn OpenDesk.stop(desk: OpenDesk) {
+    desk.flow.with { mut flow => flow.is_closed = true }
+    desk.passed.store(std.u64.MAX, .Relaxed)
+    desk.start.release(1)
+    desk.bell.release(desk.threads)
+}
+
+fn OpenDesk.close(move desk: OpenDesk) {
+    let OpenDesk { flow, .. } = move desk
+    let Flow { loads, .. } = std.sync.Mutex.into_inner(move flow)
+    for load in move loads { std.sync.Shared.release(move load) }
+}
+
+/// Decodes and writes until all is out.
+@inline(never)
+priv fn OpenDesk.work(desk: OpenDesk, whole: [u8]) {
+    let hands = Hands { placed: [], strips: [], written: [], places: [], rooms: [] }
+    let result: Result = .Nothing
+    loop {
+        let (job, woken, is_ready) = desk.flow.with { mut flow =>
+            let is_front = result is .Followed { .. }
+            flow.take_back(result, whole, mut hands)
+            let job = flow.next_job(is_front, whole, mut hands)
+            if job is .Wait { flow.waiting += 1 }
+            let woken = flow.wake()
+            if !flow.is_closed { desk.passed.store(flow.first, .Relaxed) }
+            let is_ready = flow.is_awaited && flow.is_ready()
+            if is_ready { flow.is_awaited = false }
+            (move job, woken, is_ready)
+        }
+        if woken > 0 { desk.bell.release(woken) }
+        if is_ready { desk.ready.release(1) }
+        result = .Nothing
+        match move job {
+            .Write { turn, loads } => {
+                write(loads, whole, desk.format, mut hands)
+                for load in move loads { std.sync.Shared.release(move load) }
+                result = .Written { turn }
+            }
+            .Apart { index, load } => {
+                let strip = hands.strips[0].view_of_mut()
+                result = .Guessed { index, found: guess(mut strip[0], desk, whole, index, move load) }
+            }
+            .Next { index, bit, load } => {
+                let strip = hands.strips[0].view_of_mut()
+                let needs: u64 = 0
+                let limit = load.with { l =>
+                    let start = l.start(whole)
+                    if start > bit { start } else { l.limit() }
+                }
+                let stop = go(mut strip[0], desk, whole, index, move load, limit, std.u64.MAX - 1, mut needs)
+                result = .Followed { stop, needs }
+            }
+            .Wait => desk.bell.acquire(1)
+            .Leave => return
+        }
+    }
+}
+
+/// Up to where a strip that starts in it goes, if it is not known where the next one starts.
+priv fn Load.limit(load: Load) -> u64 { if load.is_last { std.u64.MAX } else { load.size * 8 } }
+
+/// Decodes what comes after the first start of a load.
+priv fn guess(
+    mut own: bzip.inflate.Strip, desk: OpenDesk, whole: [u8], index: u64, move load: std.sync.Shared<Load>,
+) -> Option<(bzip.inflate.Start, Stop)> {
+    let (at, end, from, limit) = load.with { l => (l.start(whole), l.size * 8, l.from * 8, l.limit()) }
+    // If what looks like a block is not one, it can be the next one. After some of them, somebody wrote it for that.
+    let tries: u64 = 0
+    let found: Option<(bzip.inflate.Start, Stop)> = .None
+    while found is .None && at < end && tries < TRIES && desk.passed.load(.Relaxed) <= index {
+        match load.with({ l => own.find_start(l.view_in(whole), desk.format, at, end) }) {
+            .NotBefore(bit) => at = bit
+            .At(start) => {
+                let there = bzip.inflate.Start { bit: from + start.bit, kind: start.kind }
+                desk.tell(index, .Some(there))
+                let needs: u64 = 0
+                let stop = go(mut own, desk, whole, index, load.share(), limit, index, mut needs)
+                if stop is .Failed(_) {
+                    desk.tell(index, .None)
+                    tries += 1
+                    at = start.bit + 1
+                } else { found = .Some((there, stop)) }
+            }
+        }
+    }
+    std.sync.Shared.release(move load)
+    found
+}
+
+/// Goes on in a strip from one load to the next ones, up to the first place from the bit `start_limit` of the first one on where another one
+/// can start. `needs` is how many loads there have to be to go on from where it stops, if it is known. It leaves it if the front gets over `until`.
+priv fn go(
+    mut own: bzip.inflate.Strip, desk: OpenDesk, whole: [u8], first: u64, move load: std.sync.Shared<Load>, start_limit: u64, until: u64, mut needs: u64,
+) -> Stop {
+    let (index, limit) = (first, start_limit)
+    loop {
+        let (stop, is_over) = load.with { l => go_in(mut own, l, whole, desk, limit, until) }
+        // What is left goes on in the next load, if it is there.
+        let goes_on = false
+        if is_over && own.is_between && load.with({ l => own.place.bit < l.size * 8 }) {
+            // Only the header of a file can need more of it than what there is here.
+            stop = desk.long_header(whole, mut own, index, stop, mut needs)
+            goes_on = stop is .AtEnd
+        } else if is_over && desk.load_at(index + 1) is .Some(next) {
+            goes_on = load.with { l => next.with { other => cross(mut own, l, other, whole, stop, mut limit) } }
+            if goes_on {
+                std.mem.swap(mut load, mut next)
+                index += 1
+            }
+            std.sync.Shared.release(move next)
+        }
+        if !goes_on {
+            std.sync.Shared.release(move load)
+            return stop
+        }
+    }
+}
+
+/// The same in one load. Answers whether it is over, but not what comes after it.
+priv fn go_in(mut own: bzip.inflate.Strip, load: Load, whole: [u8], desk: OpenDesk, limit: u64, until: u64) -> (Stop, bool) {
+    let from = load.from * 8
+    match try own.go(load.view_in(whole), load.is_last, desk.format, limit, desk.passed, until) {
+        .Err(error) => (.Failed(error), false)
+        .Ok(.AtStart(start)) => (.AtStart(.{ bit: from + start.bit, kind: start.kind }), !load.is_last && limit >= load.size * 8)
+        .Ok(.NoInput) => (.Inside { bit: from + own.place.bit }, true)
+        .Ok(.NoRoom) => (.Inside { bit: from + own.place.bit }, false)
+        .Ok(.AtEnd) => (.AtEnd, false)
+        .Ok(.Unneeded) => (.Unneeded, false)
+    }
+}
+
+/// Takes a strip that stopped at the end of a load to the next one, and says up to where it goes there. If the next strip starts right there, it
+/// does not go on.
+@overflow(wrap)
+priv fn cross(mut own: bzip.inflate.Strip, load: Load, next: Load, whole: [u8], stop: Stop, mut limit: u64) -> bool {
+    let first = next.start(whole)
+    if stop is .AtStart(start) {
+        let bit = start.bit - next.from * 8
+        if bit >= first { return false }
+        own.move_on(load.view_in(whole), load.size)
+        if start.kind != .File { own.place.bit = own.inflater.start_at(next.view_in(whole), .{ bit, kind: start.kind }) }
+    } else { own.move_on(load.view_in(whole), load.size) }
+    limit = first
+    true
+}
+
+/// Reads a header that is longer than what comes after its load, with all the loads that there are. If it is whole, it answers that it is at its
+/// end; if not, where it stops, which can be `stop` again until there are `needs` loads.
+@inline(never)
+priv fn OpenDesk.long_header(desk: OpenDesk, whole: [u8], mut own: bzip.inflate.Strip, index: u64, stop: Stop, mut needs: u64) -> Stop {
+    let joined: Vec<u8> = []
+    let is_whole = false
+    let next = index
+    while desk.load_at(next) is .Some(load) {
+        is_whole = load.with { l =>
+            joined.push_bytes(l.view_in(whole)[..l.size])
+            l.is_last
+        }
+        std.sync.Shared.release(move load)
+        next += 1
+    }
+    // The front has gone past it.
+    if next == index { return .Unneeded }
+    let at = own.place.bit >> 3
+    let names = bzip.frame.Names {}
+    match try bzip.frame.read_header(joined, at, desk.format, mut names) {
+        .Err(error) => .Failed(error)
+        .Ok(.Some(body)) => {
+            if body - at > LONGEST_HEADER { return .Failed(.BadHeader) }
+            own.open_file(body * 8)
+            .AtEnd
+        }
+        .Ok(.None) => {
+            // Nobody has to keep a name without end.
+            if joined.len() - at > LONGEST_HEADER { return .Failed(.BadHeader) }
+            if is_whole { return .Failed(.Truncated) }
+            needs = next + 1
+            stop
+        }
+    }
+}
+
+/// The load number `index`, if it is here.
+priv fn OpenDesk.load_at(desk: OpenDesk, index: u64) -> Option<std.sync.Shared<Load>> {
+    desk.flow.with { mut flow =>
+        if index < flow.base || index >= flow.count() { .None } else { .Some(flow.loads[index - flow.base].share()) }
+    }
+}
+
+/// Says where the strip of a load starts, or that it is not known after all, for nobody to wait for what is not coming.
+priv fn OpenDesk.tell(desk: OpenDesk, index: u64, start: Option<bzip.inflate.Start>) {
+    let woken = desk.flow.with { mut flow =>
+        if index >= flow.base { flow.slots[index - flow.base] = if start is .Some(s) { .Taken(s) } else { .Searched } }
+        flow.wake()
+    }
+    if woken > 0 { desk.bell.release(woken) }
+}
+
+/// Writes what a strip has.
+@inline(never)
+priv fn write(loads: [std.sync.Shared<Load>], whole: [u8], format: bzip.Format, mut hands: Hands) {
+    let placed = hands.placed.pop() ?? return
+    let Placed { strip, places, error, .. } = move placed
+    let bytes = hands.rooms.pop() ?? []
+    bytes.clear()
+    let own = strip.view_of()
+    let size = own[0].size()
+    bytes.reserve(size)
+    let spans: Vec<Span> = []
+    let ends: Vec<bzip.inflate.FileEnd> = own[0].ends.clone()
+    let done: u64 = 0
+    for i in 0..ends.len() + 1 {
+        let (from, end) = (done, if i < ends.len() { ends[i].size } else { size })
+        let sum = bzip.frame.new_sum(format)
+        while done < end {
+            let n = std.num.min(end - done, NEAR)
+            // It is near when it is written.
+            bytes.resize_u8(done + n, 0)
+            let out = bytes.view_of_mut()
+            own[0].write(done, places, mut out[done..done + n]) { input, at, mut raw => copy_raw(loads[input], whole, at, mut raw) }
+            sum.pos = done
+            sum.add(out, done + n)
+            done += n
+        }
+        spans.push(Span { size: end - from, sum: sum.value })
+    }
+    hands.written.push(Written { bytes: move bytes, spans: move spans, ends: move ends, error })
+    hands.strips.push(move strip)
+    hands.places.push(move places)
+}
+
+/// Copies to `out` what a load has from `at` on.
+priv fn copy_raw(load: std.sync.Shared<Load>, whole: [u8], at: u64, mut out: [u8]) {
+    load.with { l =>
+        let _ = std.slice.copy_from(mut out, l.view_in(whole)[at..at + out.len()])
+    }
+}
+
+/// How many loads there have been.
+priv fn Flow.count(f: Flow) -> u64 { f.base + f.froms.len() }
+
+/// In which load the bit `bit` of the input is, if it is here.
+priv fn Flow.index_of(f: Flow, bit: u64) -> Option<u64> {
+    let at = bit >> 3
+    if at >= f.end && !f.is_ended { return .None }
+    let count = f.froms.view_of().partition_point(|from| from <= at)
+    if count == 0 { .None } else { .Some(f.base + count - 1) }
+}
+
+/// Where the front is, if nobody goes on from there.
+priv fn Flow.front_bit(f: Flow) -> Option<u64> {
+    match f.front {
+        .AtStart(start) => .Some(start.bit)
+        .Inside { bit } => .Some(bit)
+        .Taken | .Over => .None
+    }
+}
+
+/// Whether nobody can go on from the front until there is more of the input.
+priv fn Flow.is_starving(f: Flow) -> bool {
+    if f.is_ended { return false }
+    let .Some(bit) = f.front_bit() else { return false }
+    f.count() < f.needs || f.index_of(bit) is .None
+}
+
+/// Where somebody has to go on from the front, if there is room for what comes out: in which load, and at which bit of it.
+priv fn Flow.open_front(f: Flow) -> Option<(u64, u64)> {
+    if f.outs.len() >= f.most_outs || f.spare.is_empty() || f.is_starving() { return .None }
+    let bit = f.front_bit() ?? return .None
+    let index = f.index_of(bit) ?? return .None
+    if f.front is .AtStart(start) {
+        // Who starts at something else is wrong, and who does not know where to start can take long.
+        if f.slots[index - f.base] is .Taken(other) { if start == other { return .None } }
+    }
+    .Some((index, bit - f.froms[index - f.base] * 8))
+}
+
+/// How many loads there are to look for a start in, if there are strips for them. One is always for the front: if all of them waited for what comes
+/// before, nothing would go on.
+priv fn Flow.free_slots(f: Flow) -> u64 {
+    let waiting: u64 = 0
+    for slot in f.slots { if slot is .Searched | .Taken(_) | .Decoded { .. } { waiting += 1 } }
+    std.num.min(std.num.min(f.count().saturating_sub(f.next), f.spare.len()), f.strips.saturating_sub(waiting + 1))
+}
+
+/// How many of those that wait have something to do now.
+priv fn Flow.wake(mut f: Flow) -> u64 {
+    if f.waiting == 0 { return 0 }
+    let jobs = f.placed.len() + f.free_slots() + if f.open_front() is .Some(_) { 1 } else { 0 }
+    let woken = if f.is_done() { f.waiting } else { std.num.min(f.waiting, jobs) }
+    f.waiting -= woken
+    woken
+}
+
+/// Whether there is nothing left for the threads.
+priv fn Flow.is_done(f: Flow) -> bool { f.is_closed || f.front is .Over && f.placed.is_empty() }
+
+/// Whether whoever gives the input has something to do: to take what comes out, or to give more.
+priv fn Flow.is_ready(f: Flow) -> bool {
+    if f.outs.is_empty() { f.front is .Over || f.has_room() } else { f.outs[0] is .Ready(_) || f.has_room() }
+}
+
+/// Whether there is room for one more load.
+priv fn Flow.has_room(f: Flow) -> bool { !f.is_ended && (f.froms.len() < f.most_loads || f.is_starving()) }
+
+/// What there is to do.
+///
+/// Whoever comes from the front goes on there first if nobody else has what is next: the others can write meanwhile, and not that.
+priv fn Flow.next_job(mut f: Flow, is_front: bool, whole: [u8], mut hands: Hands) -> Job {
+    f.advance(whole)
+    if f.is_done() { return .Leave }
+    let front = f.open_front()
+    if !f.placed.is_empty() && !(is_front && front is .Some(_) && f.placed.len() < AHEAD) {
+        let placed = f.placed.remove(0) ?? return .Wait
+        let loads: Vec<std.sync.Shared<Load>> = Vec.new_linear()
+        let own = placed.strip.view_of()
+        if !own[0].raws.is_empty() {
+            for i in 0..own[0].inputs + 1 { loads.push_linear(f.loads[placed.load - f.base + i].share()) }
+        }
+        hands.rooms.push(f.spare_outs.pop() ?? [])
+        let turn = placed.turn
+        hands.placed.push(move placed)
+        return .Write { turn, loads: move loads }
+    }
+    if front is .Some((index, bit)) {
+        let strip = f.spare.pop() ?? return .Wait
+        let own = strip.view_of_mut()
+        let at = bit
+        let is_file = f.is_between
+        if f.front is .AtStart(start) {
+            is_file = start.kind == .File
+            if !is_file { at = f.loads[index - f.base].with { l => own[0].inflater.start_at(l.view_in(whole), .{ bit, kind: start.kind }) } }
+        } else { std.mem.swap(mut f.inflater[0], mut own[0].inflater) }
+        own[0].follow(at, is_file, f.places, f.known)
+        own[0].has_files = f.has_files
+        f.front = .Taken
+        f.taken = index
+        f.next = std.num.max(f.next, index + 1)
+        hands.strips.push(move strip)
+        return .Next { index, bit, load: f.loads[index - f.base].share() }
+    }
+    if f.free_slots() > 0 {
+        let index = f.next
+        f.next += 1
+        f.slots[index - f.base] = .Searched
+        hands.strips.push(f.spare.pop() ?? return .Wait)
+        return .Apart { index, load: f.loads[index - f.base].share() }
+    }
+    .Wait
+}
+
+@inline(never)
+priv fn new_strip() -> Box<bzip.inflate.Strip> { Box.new(bzip.inflate.Strip.new()) }
+
+/// Keeps what a thread has done.
+priv fn Flow.take_back(mut f: Flow, result: Result, whole: [u8], mut hands: Hands) {
+    match result {
+        .Nothing => {}
+        .Written { turn } => {
+            f.outs[turn - f.first_out] = .Ready(hands.written.pop() ?? return)
+            f.spare.push(hands.strips.pop() ?? return)
+            f.spare_places.push(hands.places.pop() ?? return)
+        }
+        .Guessed { index, found } => {
+            let strip = hands.strips.pop() ?? return
+            f.misses = if found is .None { f.misses + 1 } else { 0 }
+            // Where nobody finds anything, almost all of them wait to write instead.
+            if f.misses > FEW { f.next = std.num.max(f.next, index + std.num.min(f.misses, FAR)) }
+            let is_needed = index >= f.first && index >= f.base
+            if is_needed { f.slots[index - f.base] = .Empty }
+            if found is .Some((start, stop)) && is_needed {
+                f.slots[index - f.base] = .Decoded { start, stop, strip: move strip }
+            } else { f.spare.push(move strip) }
+        }
+        .Followed { stop, needs } => {
+            let strip = hands.strips.pop() ?? return
+            f.needs = needs
+            f.place(move strip, f.taken, stop, whole)
+        }
+    }
+}
+
+/// Puts in their place the strips that are next, while there is room for what comes out, and lets go what is behind them.
+priv fn Flow.advance(mut f: Flow, whole: [u8]) {
+    while f.front is .AtStart(at) {
+        let index = f.index_of(at.bit) ?? break
+        // Those that were jumped over started at something else.
+        while f.first < index {
+            f.drop_slot(f.first)
+            f.first += 1
+        }
+        if f.outs.len() >= f.most_outs { break }
+        let i = index - f.base
+        if f.slots[i] is .Untaken | .Searched | .Taken(_) | .Empty { break }
+        let slot = std.mem.replace(mut f.slots[i], .Empty)
+        if move slot is .Decoded { start, stop, strip } {
+            if start == at && strip.view_of()[0].can_follow(f.known) { f.place(move strip, index, stop, whole) } else {
+                f.spare.push(move strip)
+                break
+            }
+        }
+    }
+    f.drop_loads()
+}
+
+/// Frees what there is of a load where nobody has to start any more.
+priv fn Flow.drop_slot(mut f: Flow, index: u64) {
+    if index < f.base { return }
+    let i = index - f.base
+    if f.slots[i] is .Searched | .Taken(_) { return }
+    if std.mem.replace(mut f.slots[i], .Empty) is .Decoded { strip, .. } { f.spare.push(move strip) }
+}
+
+/// Lets go the loads that come before all that somebody needs.
+priv fn Flow.drop_loads(mut f: Flow) {
+    let needed = match f.front {
+        .Taken => f.taken
+        .Over => f.count()
+        _ => f.index_of(f.front_bit() ?? 0) ?? f.count()
+    }
+    for out in f.outs { if out is .Waiting { load } { needed = std.num.min(needed, load) } }
+    while f.base < needed { f.drop_load() }
+}
+
+/// Lets go the first one, and keeps its memory if nobody else has it.
+priv fn Flow.drop_load(mut f: Flow) {
+    f.drop_slot(f.base)
+    let _ = f.slots.remove(0) ?? return
+    let _ = f.froms.remove(0) ?? return
+    for k in 1..f.loads.len_linear() { std.slice.swap(mut f.loads, k - 1, k) }
+    let .Ok(last) = try f.loads.pop_linear() else { return }
+    match std.sync.Shared.try_unwrap(move last) {
+        .Ok(load) => {
+            let Load { bytes, .. } = move load
+            if !bytes.is_empty() { f.spare_loads.push(move bytes) }
+        }
+        .Err(other) => std.sync.Shared.release(move other)
+    }
+    f.base += 1
+    f.first = std.num.max(f.first, f.base)
+    f.next = std.num.max(f.next, f.base)
+}
+
+/// Puts the strip that starts at the front, in the load `load`, in its place. What stopped it is at the front now.
+priv fn Flow.place(mut f: Flow, move strip: Box<bzip.inflate.Strip>, load: u64, stop: Stop, whole: [u8]) {
+    let own = strip.view_of_mut()
+    f.known = own[0].known_after(f.known)
+    f.made += own[0].size()
+    f.has_files = own[0].has_files
+    f.front = match stop {
+        .AtStart(start) => .AtStart(start)
+        .Inside { bit } => {
+            std.mem.swap(mut f.inflater[0], mut own[0].inflater)
+            f.is_between = own[0].is_between
+            .Inside { bit }
+        }
+        .AtEnd | .Unneeded | .Failed(_) => .Over
+    }
+    f.read = std.num.max(f.front_bit() ?? 0, f.read)
+    let after = f.spare_places.pop() ?? bzip.inflate.new_places()
+    own[0].places_after(f.places, mut after) { input, at, mut raw => copy_raw(f.loads[load - f.base + input], whole, at, mut raw) }
+    let places = std.mem.replace(mut f.places, move after)
+    let error: Option<bzip.Error> = if stop is .Failed(e) { .Some(e) } else { .None }
+    f.placed.push(Placed { strip: move strip, turn: f.first_out + f.outs.len(), load, places: move places, error })
+    f.outs.push(.Waiting { load })
+}
+
+/// What comes out next, if it is written.
+priv fn Flow.next_out(mut f: Flow) -> Option<Written> {
+    if f.outs.is_empty() || f.outs[0] is .Waiting { .. } { return .None }
+    let out = f.outs.remove(0) ?? return .None
+    f.first_out += 1
+    if move out is .Ready(written) { .Some(written) } else { .None }
+}
+
+/// Puts one more load in the line.
+priv fn Flow.add(mut f: Flow, move load: Load) {
+    f.froms.push(load.from)
+    f.slots.push(.Untaken)
+    f.end = load.from + load.size
+    f.is_ended = load.is_last
+    f.loads.push_linear(std.sync.Shared.new(move load))
+}
+
+/// What whoever gives the input has.
+struct Opener {
+    desk: view OpenDesk
+    /// What decodes it in this thread until there is enough for the others, and none from then on. What is not compressed takes less here than to
+    /// take it to them.
+    alone: Vec<Box<bzip.inflate.Stream>>
+    /// How many bytes with codes there have been, less a few for those without them.
+    coded: u64
+    /// The load that is not whole yet, where it starts, and how many bytes it will have of its own.
+    own: Vec<u8>
+    from: u64
+    size: u64
+    has_flushes: bool
+    is_raw: bool
+    is_ended: bool
+    /// Whether nothing else comes out.
+    is_over: bool
+    /// Memory for others to write in.
+    old: Vec<Vec<u8>>
+    /// How many bytes can still come out, and those that have of the file that is coming out.
+    left: u64
+    sum: bzip.inflate.Sum
+    made: u64
+    error: Option<bzip.Error>
+}
+
+@inline(never)
+fn Opener.new(desk: OpenDesk) -> Opener {
+    Opener {
+        desk, alone: [Box.new(bzip.inflate.Stream.new(desk.format, desk.max_out))], coded: 0, own: [], from: 0, size: 0, has_flushes: false,
+        is_raw: false, is_ended: false, is_over: false, old: [], left: 0, sum: bzip.frame.new_sum(desk.format), made: 0, error: .None,
+    }
+}
+
+/// Takes what it can of `chunk`, and appends to `out` what comes out next, if it is there. Returns how many bytes it has taken.
+fn Opener.push(mut o: Opener, chunk: [u8], mut out: Vec<u8>) -> u64 fails { bzip.Error } {
+    if o.error is .Some(error) { fail error }
+    if !o.alone.is_empty() { return o.push_alone(chunk, mut out)? }
+    let taken = o.fill(chunk)
+    loop {
+        if o.is_over { return chunk.len() }
+        if o.own.len() < o.size + EXTRA || o.step([], mut out)? { return taken }
+        taken += o.fill(chunk[taken..])
+    }
+}
+
+/// After how many bytes with codes the threads start.
+priv fn OpenDesk.enough(desk: OpenDesk) -> u64 { desk.sizes.enough * if desk.threads < MANY { 2 } else { 1 } }
+
+/// Appends to `out` what comes out next of an input that is all there. Answers whether there can be more.
+fn Opener.next(mut o: Opener, whole: [u8], mut out: Vec<u8>) -> bool fails { bzip.Error } {
+    if !o.alone.is_empty() && o.desk.threads > 1 && whole.len() >= o.desk.enough() { o.begin(whole) }
+    if !o.alone.is_empty() && o.from < whole.len() {
+        let from = o.from
+        o.from = from + o.push_alone(whole[from..], mut out)?
+        if o.from < whole.len() { return true }
+    }
+    o.finish(whole, mut out)?
+}
+
+/// Appends to `out` what comes out next once the input is over. Answers whether there can be more.
+fn Opener.finish(mut o: Opener, whole: [u8], mut out: Vec<u8>) -> bool fails { bzip.Error } {
+    if o.error is .Some(error) { fail error }
+    if !o.alone.is_empty() {
+        return o.finish_alone(mut out) catch {
+            error => {
+                o.error = .Some(error)
+                fail error
+            }
+        }
+    }
+    if whole.is_empty() && !o.is_ended && !o.is_over {
+        o.is_ended = true
+        let bytes = std.mem.replace(mut o.own, [])
+        let size = bytes.len()
+        let load = Load { bytes: move bytes, from: o.from, size, is_last: true, has_flushes: o.has_flushes, is_raw: o.is_raw }
+        let woken = o.desk.flow.with { mut flow =>
+            flow.add(move load)
+            flow.wake()
+        }
+        if woken > 0 { o.desk.bell.release(woken) }
+    }
+    while !o.is_over { if o.step(whole, mut out)? { return true } }
+    false
+}
+
+/// The same as [[Opener.finish]], in this thread.
+priv fn Opener.finish_alone(mut o: Opener, mut out: Vec<u8>) -> bool fails { bzip.Error } {
+    let stream = o.alone[0].view_of_mut()
+    if stream[0].is_full { let _ = stream[0].push_some([], mut out, out.len() + GIVEN)? }
+    if !stream[0].is_full { stream[0].finish()? }
+    stream[0].is_full
+}
+
+/// The same as [[Opener.push]], in this thread.
+priv fn Opener.push_alone(mut o: Opener, chunk: [u8], mut out: Vec<u8>) -> u64 fails { bzip.Error } {
+    let stream = o.alone[0].view_of_mut()
+    let (at, most) = (0u64, out.len() + GIVEN)
+    let enough = o.desk.enough()
+    while at < chunk.len() {
+        let end = std.num.min(at + SLICE, chunk.len())
+        let used = stream[0].push_some(chunk[at..end], mut out, most)?
+        at += used
+        // What comes after the stream is left out.
+        if stream[0].is_ended() { return chunk.len() }
+        o.from += used
+        // More than one byte with codes for each eight without them takes longer than the rest.
+        o.coded = if stream[0].is_raw() { o.coded.saturating_sub(used / 8) } else { o.coded + used }
+        if o.coded >= enough && o.desk.threads > 1 && stream[0].can_leave() {
+            o.begin([])
+            return at
+        }
+        if stream[0].is_full { return at }
+    }
+    at
+}
+
+/// Starts the threads, from where this one is.
+@inline(never)
+priv fn Opener.begin(mut o: Opener, whole: [u8]) {
+    let alone = o.alone.pop() ?? return
+    let stream = alone.view_of_mut()
+    if whole.is_empty() { o.set_size(o.desk.max_out - stream[0].left, o.from) } else { o.look(whole) }
+    o.from = 0
+    o.left = stream[0].left
+    // Between two files, the stream still has what is of the one before.
+    if !stream[0].is_between() {
+        o.sum = stream[0].sum
+        o.made = stream[0].size
+    }
+    o.own = std.mem.replace(mut stream[0].held, [])
+    // They take a while to start, and until there is a load they only wait.
+    o.desk.start.release(1)
+    // The allocator of the system keeps apart what each thread asks for, and gives little of it back: this one asks for all that is large.
+    let (strips, rooms): (Vec<Box<bzip.inflate.Strip>>, Vec<Vec<u8>>) = ([], [])
+    for _ in 0..most_strips(o.desk.threads) {
+        strips.push(new_strip())
+        rooms.push(Vec.with_capacity(bzip.inflate.LONGEST_STRIP + bzip.inflate.ROOM))
+    }
+    o.desk.flow.with { mut flow =>
+        flow.strips = strips.len()
+        flow.spare.append_move(move strips)
+        flow.spare_outs.append_move(move rooms)
+        flow.is_between = stream[0].is_between()
+        flow.has_files = stream[0].has_files
+        flow.places = bzip.inflate.new_places()
+        flow.known = stream[0].leave_window(mut flow.places)
+        flow.inflater.push(bzip.inflate.Inflater.new())
+        std.mem.swap(mut flow.inflater[0], mut stream[0].inflater)
+        flow.front = .Inside { bit: stream[0].bit }
+    }
+}
+
+/// Decides how the input is shared out before anything comes out of it.
+priv fn Opener.look(mut o: Opener, whole: [u8]) {
+    o.set_size(bzip.parallel.size_inside(whole, o.desk.format) ?? whole.len() * 4, whole.len())
+    o.has_flushes = bzip.inflate.find_flush(whole, 0, std.num.min(FLUSHED, whole.len()) * 8) is .Some(_)
+}
+
+/// Decides how many bytes the next load has, if `made` have come out of `read`.
+priv fn Opener.set_size(mut o: Opener, made: u64, read: u64) {
+    if read == 0 { return }
+    o.is_raw = made < read / 2 * 3
+    let sizes = o.desk.sizes
+    o.size = std.num.clamp(sizes.much / (made / read + 1), sizes.shortest, if o.is_raw { sizes.longest_raw } else { sizes.longest })
+}
+
+/// Copies to the load what there is room for.
+priv fn Opener.fill(mut o: Opener, chunk: [u8]) -> u64 {
+    let n = std.num.min(chunk.len(), o.size + EXTRA - o.own.len())
+    o.own.push_bytes(chunk[..n])
+    n
+}
+
+/// Waits until something comes out, or there is room for the load. Answers whether something has come out.
+priv fn Opener.step(mut o: Opener, whole: [u8], mut out: Vec<u8>) -> bool fails { bzip.Error } {
+    loop {
+        let (written, has_moved) = o.meet(whole)
+        if move written is .Some(w) {
+            o.deliver(move w, mut out) catch {
+                error => {
+                    o.error = .Some(error)
+                    fail error
+                }
+            }
+            return true
+        }
+        if has_moved || o.is_over { return false }
+        o.desk.ready.acquire(1)
+    }
+}
+
+/// Takes what comes out next, if it is there, and puts the load in the line if it is whole and there is room. Answers whether it was put.
+priv fn Opener.meet(mut o: Opener, whole: [u8]) -> (Option<Written>, bool) {
+    let is_whole = !o.is_ended && (!whole.is_empty() || o.own.len() == o.size + EXTRA)
+    // The last one has all that is left.
+    let is_last = !whole.is_empty() && whole.len() - o.from <= o.size + EXTRA
+    if is_last { o.size = whole.len() - o.from }
+    if is_whole && whole.is_empty() && !o.has_flushes && o.from < FLUSHED { o.has_flushes = bzip.inflate.find_flush(o.own, 0, o.size * 8) is .Some(_) }
+    let (own, old) = (std.mem.replace(mut o.own, []), std.mem.replace(mut o.old, []))
+    let (from, size, has_flushes, is_raw) = (o.from, o.size, o.has_flushes, o.is_raw)
+    let desk = o.desk
+    let room = desk.sizes.longest + EXTRA
+    let (written, has_moved, is_over, woken, made, read) = desk.flow.with { mut flow =>
+        flow.spare_outs.append_move(move old)
+        let was_full = flow.outs.len() == flow.most_outs
+        let written = flow.next_out()
+        // What has come out leaves room for more. If there was room, the others see to it.
+        if was_full { flow.advance(whole) }
+        let has_moved = is_whole && flow.has_room()
+        if has_moved && !whole.is_empty() { flow.add(.{ bytes: [], from, size, is_last, has_flushes, is_raw }) } else if has_moved {
+            let next = flow.spare_loads.pop() ?? Vec.with_capacity(room)
+            next.clear()
+            // The next one starts with what this one has of it.
+            next.push_bytes(own.view_of()[size..])
+            flow.add(.{ bytes: std.mem.replace(mut own, move next), from, size, is_last: false, has_flushes, is_raw })
+        }
+        let is_over = flow.front is .Over && flow.outs.is_empty()
+        if written is .None && !has_moved && !is_over { flow.is_awaited = true }
+        (move written, has_moved, is_over, flow.wake(), flow.made, flow.read >> 3)
+    }
+    if woken > 0 { desk.bell.release(woken) }
+    o.own = move own
+    o.is_over = is_over
+    if has_moved {
+        o.is_ended = is_last
+        o.from += size
+        // As what there has been up to here says.
+        o.set_size(made, read)
+    }
+    (move written, has_moved)
+}
+
+/// Appends to `out` what a strip has, up to what is wrong.
+priv fn Opener.deliver(mut o: Opener, move written: Written, mut out: Vec<u8>) fails { bzip.Error } {
+    let Written { bytes, spans, ends, error } = move written
+    let size: u64 = 0
+    for i in 0..spans.len() {
+        let span = spans[i]
+        if span.size > o.left {
+            size += o.left
+            error = .Some(.OutputTooLarge)
+            break
+        }
+        size += span.size
+        o.left -= span.size
+        o.made += span.size
+        o.sum.append(span.sum, span.size)
+        if i < ends.len() {
+            if (try bzip.frame.check_trailer(ends[i].trailer, 0, o.desk.format, o.sum.value, o.made)) is .Err(e) {
+                error = .Some(e)
+                break
+            }
+            o.sum = bzip.frame.new_sum(o.desk.format)
+            o.made = 0
+        }
+    }
+    bytes.truncate(size)
+    hand_over(mut bytes, mut out)
+    o.old.push(move bytes)
+    if error is .Some(e) { fail e }
+}

@@ -1,0 +1,159 @@
+#!/bin/sh
+# Builds the programs that compare/ runs, one for each library, in target/compare/bin: for this processor and with all the optimisations that
+# each one has. Does nothing with those that are there already and up to date.
+#   compare-build [NAME]...
+set -eu
+cd "$(dirname "$0")/.."
+root=$PWD to=$root/target/compare rivals=$root/target/rivals c=$root/compare/c
+export MISE_ENV=compare
+# Everything that they download or keep stays in target/.
+export ZIG_GLOBAL_CACHE_DIR="$to/zig" ZIG_LOCAL_CACHE_DIR="$to/zig" CARGO_HOME="$to/cargo" GOPATH="$to/go" GOCACHE="$to/go/cache" GOTOOLCHAIN=local
+mkdir -p "$to/bin"
+
+# compile FILE...: all of it in a program with the protocol of compare/c/runner.c, called $name.
+compile() {
+  mise x -- zig cc -O3 -march=native -DNDEBUG -fno-sanitize=all -w -I"$c" "$c/runner.c" "$@" -o "$to/bin/$name.part"
+  mv "$to/bin/$name.part" "$to/bin/$name"
+}
+
+# The objects of $name, in a folder that starts empty.
+objects() {
+  rm -rf "$to/objects/$name"
+  mkdir -p "$to/objects/$name"
+  cd "$to/objects/$name"
+}
+
+build() {
+  case $name in
+    libdeflate)
+      tools/rivals libdeflate
+      compile "$c/libdeflate.c" -I"$rivals/libdeflate" "$rivals"/libdeflate/lib/*.c "$rivals"/libdeflate/lib/x86/*.c
+      ;;
+    zlib)
+      tools/rivals zlib
+      compile "$c/zlib.c" -I"$rivals/zlib" -DHAVE_UNISTD_H "$rivals"/zlib/*.c
+      ;;
+    isa-l)
+      tools/rivals isa-l
+      src=$rivals/isa-l
+      (
+        objects
+        # Those that it says it is made of.
+        awk '/^lsrc_x86_64/ { is = 1 } /^$/ { is = 0 } is' "$src/igzip/Makefile.am" "$src/crc/Makefile.am" | grep -o '[a-z]*/[a-z0-9_]*\.asm' \
+          | while read -r file; do mise x -- nasm -f elf64 -I"$src/" -I"$src/include/" -I"$src/$(dirname "$file")/" "$src/$file" -o "$(basename "$file" .asm).o"; done
+      )
+      compile "$c/isa-l.c" -I"$src/include" "$src"/igzip/igzip.c "$src"/igzip/hufftables_c.c "$src"/igzip/igzip_base.c \
+        "$src"/igzip/igzip_icf_base.c "$src"/igzip/adler32_base.c "$src"/igzip/flatten_ll.c "$src"/igzip/encode_df.c \
+        "$src"/igzip/igzip_icf_body.c "$src"/igzip/huff_codes.c "$src"/igzip/igzip_inflate.c "$src"/crc/crc_base.c "$src"/crc/crc64_base.c \
+        "$to"/objects/isa-l/*.o
+      ;;
+    zlib-ng)
+      tools/rivals zlib-ng
+      dir=$to/objects/zlib-ng
+      printf '#!/bin/sh\nexec zig ar "$@"\n' >"$to/ar"
+      printf '#!/bin/sh\nexec zig ranlib "$@"\n' >"$to/ranlib"
+      chmod +x "$to/ar" "$to/ranlib"
+      mise x -- cmake -G Ninja -S "$rivals/zlib-ng" -B "$dir" -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DBUILD_TESTING=OFF \
+        -DWITH_GTEST=OFF -DWITH_NATIVE_INSTRUCTIONS=ON -DCMAKE_C_COMPILER=zig -DCMAKE_C_COMPILER_ARG1=cc -DCMAKE_AR="$to/ar" \
+        -DCMAKE_RANLIB="$to/ranlib" -DCMAKE_C_FLAGS=-fno-sanitize=all
+      mise x -- cmake --build "$dir"
+      compile "$c/zlib.c" -DNG -I"$dir" -I"$rivals/zlib-ng" "$dir/libz-ng.a"
+      ;;
+    zlib-rs)
+      tools/rivals zlib-rs zlib
+      dir=$to/objects/zlib-rs
+      (
+        cd "$rivals/zlib-rs/libz-rs-sys-cdylib"
+        RUSTFLAGS="-C target-cpu=native" mise x -- cargo rustc --quiet --release --locked --crate-type staticlib --target-dir "$dir"
+      )
+      compile "$c/zlib.c" -I"$rivals/zlib" "$dir"/release/*.a -lunwind
+      ;;
+    go | klauspost)
+      dir=std
+      [ "$name" = go ] || dir=klauspost
+      (cd compare/go && GOAMD64=v3 mise x -- go build -o "$to/bin/$name" "./$dir")
+      ;;
+    zopfli)
+      tools/rivals zopfli
+      src=$rivals/zopfli/src/zopfli
+      compile "$c/zopfli.c" -I"$src" "$src"/[!z]*.c "$src"/zlib_container.c "$src"/zopfli_lib.c -lm
+      ;;
+    ect)
+      tools/rivals ect
+      src=$rivals/ect/src
+      (
+        objects
+        for file in "$src"/zopfli/blocksplitter.c "$src"/zopfli/lz77.c "$src"/zopfli/squeeze.c "$src"/zopfli/util.c "$src"/LzFind.c \
+          "$src"/zopfli/deflate.cpp "$src"/zopfli/katajainen.cpp; do
+          compiler=cc
+          case $file in *.cpp) compiler='c++ -std=c++17' ;; esac
+          # shellcheck disable=SC2086
+          mise x -- zig $compiler -O3 -march=native -DNDEBUG -DNOMULTI=1 -fno-sanitize=all -w -I"$src/zopfli" -c "$file"
+        done
+      )
+      compile "$c/ect.c" -I"$src/zopfli" "$to"/objects/ect/*.o -lc++ -lm
+      ;;
+    pigz)
+      tools/rivals pigz zlib
+      mise x -- zig cc -O3 -march=native -DNDEBUG -DNOZOPFLI -DHAVE_UNISTD_H -fno-sanitize=all -w -I"$rivals/zlib" "$rivals"/pigz/pigz.c \
+        "$rivals"/pigz/yarn.c "$rivals"/pigz/try.c "$rivals"/zlib/*.c -lpthread -lm -o "$to/bin/pigz"
+      ;;
+    whole)
+      mise x -- zig cc -O3 "$c/whole.c" -o "$to/bin/whole"
+      ;;
+    pgzip)
+      (cd compare/go && GOAMD64=v3 mise x -- go build -o "$to/bin/pgzip" ./pgzip)
+      ;;
+    rapidgzip)
+      # The sources of the package, since those of the repository are in several ones.
+      src=$rivals/rapidgzip-0.17.0
+      if [ ! -d "$src" ]; then
+        curl --fail --silent --show-error --location --retry 3 --output "$to/rapidgzip.tar.gz" \
+          https://files.pythonhosted.org/packages/98/2a/7c2d5099b91a3655d1cfc78dc67863984447bad5a4958a1185e3878f52c6/rapidgzip-0.17.0.tar.gz
+        echo "ead78dc00aea514027e91811d83ad2499fb866a4d5b20b1072fe698e2028b36d  $to/rapidgzip.tar.gz" | sha256sum --check --quiet
+        tar -xzf "$to/rapidgzip.tar.gz" -C "$rivals"
+      fi
+      tools/rivals zlib
+      others=$src/src/external
+      (
+        objects
+        # The files of ISA-L that its setup.py names: the ones that go alone.
+        for file in "$others"/isa-l/igzip/igzip_*.asm "$others"/isa-l/igzip/adler32_*.asm "$others"/isa-l/igzip/encode_df_0*.asm \
+          "$others"/isa-l/igzip/proc_heap.asm "$others"/isa-l/igzip/rfc1951_lookup.asm "$others"/isa-l/crc/crc32_gzip*.asm "$others"/isa-l/crc/crc_multibinary.asm "$others"/isa-l/crc/crc_const.asm; do
+          case $file in
+            *_types.asm | *decode_block_stateless.asm | *update_histogram.asm) continue ;;
+          esac
+          mise x -- nasm -f elf64 -I"$others/isa-l/" -I"$others/isa-l/include/" -I"$(dirname "$file")/" "$file" -o "$(basename "$file" .asm).o"
+        done
+        mise x -- zig cc -O3 -march=native -DNDEBUG -D_GNU_SOURCE -DENABLE_OVERRIDE=0 -DHAVE_UNISTD_H -fno-sanitize=all -w -c -I"$others/isa-l/include" \
+          "$others"/isa-l/igzip/igzip.c "$others"/isa-l/igzip/hufftables_c.c "$others"/isa-l/igzip/igzip_*base.c "$others"/isa-l/igzip/adler32_base.c \
+          "$others"/isa-l/igzip/flatten_ll.c "$others"/isa-l/igzip/encode_df.c "$others"/isa-l/igzip/igzip_icf_body.c "$others"/isa-l/igzip/huff_codes.c \
+          "$others"/isa-l/igzip/igzip_inflate.c "$others"/isa-l/crc/crc_base.c "$others"/rpmalloc/rpmalloc/rpmalloc.c "$rivals"/zlib/*.c
+      )
+      mise x -- zig c++ -std=c++17 -O3 -march=native -DNDEBUG -fconstexpr-steps=99000100 -fno-sanitize=all -w -DLIBRAPIDARCHIVE_WITH_ISAL \
+        -DLIBRAPIDARCHIVE_WITH_ZLIB -DLIBRAPIDARCHIVE_WITH_RPMALLOC -I"$src/src" -I"$others/cxxopts/include" -I"$others/libsais/include" \
+        -I"$others/rpmalloc/rpmalloc" -I"$others/isa-l/include" -I"$others/isa-l" -I"$rivals/zlib" "$src/src/tools/rapidgzip.cpp" \
+        "$to"/objects/rapidgzip/*.o -lpthread -o "$to/bin/rapidgzip"
+      ;;
+    *)
+      echo "compare-build: there is no $name" >&2
+      exit 2
+      ;;
+  esac
+}
+
+# Those in Blood each time, since it knows by itself what is up to date.
+export BLOOD_CPU=native
+tools/blood build compare.main -o "$to/compare"
+tools/blood build compare.ours.main -o "$to/bin/ours"
+tools/blood build compare.blood.main -o "$to/bin/std"
+
+[ $# -gt 0 ] || set -- libdeflate zlib isa-l zlib-ng zlib-rs go klauspost zopfli ect whole pigz pgzip rapidgzip
+for name do
+  [ -e "$to/bin/$name" ] && [ -z "$(find compare/c compare/go tools/compare-build tools/rivals mise.compare.lock -newer "$to/bin/$name")" ] && continue
+  if ! build >"$to/$name.log" 2>&1; then
+    tail -n 20 "$to/$name.log" >&2
+    echo "compare-build: $name does not build" >&2
+    exit 1
+  fi
+done

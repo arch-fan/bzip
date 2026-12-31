@@ -1,0 +1,49 @@
+/// Compares this library with others: how long each of their levels takes, how much it leaves and how much memory it needs.
+///
+///     compare --measure NAME [SET]...   measures it all on this core, and keeps it in target/compare/NAME.txt
+///     compare --threads                 the same with several threads, in target/compare/threads.txt
+///     compare --report [WHEN]           writes the tables and the charts with what `fast`, `slow` and `threads` have
+///
+/// These are for itself, where -1 is to decompress: all at once, in pieces, and to decompress with only the output in pieces.
+///
+///     compare --pack LEVEL FILE
+///     compare --pieces LEVEL FILE
+///     compare --given FILE
+///
+/// Each library has a program that goes from memory to memory with one thread (compare/c/runner.c): those in Blood are in compare/run.blood.
+namespace compare
+
+pub struct Failed { pub why: str }
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        try { run(std.os.args())? } catch {
+            Failed { why } => {
+                std.sys.Stdio.eprintln("compare: $why")
+                return 1
+            }
+        }
+    }
+    0
+}
+
+priv fn run(words: Vec<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { Failed } {
+    if words.len() > 1 && words[0] == "--measure" {
+        let sets: Vec<str> = []
+        for word in words[2..] { sets.push(word.clone()) }
+        if sets.is_empty() { for set in SETS { sets.push(set.clone()) } }
+        return measure(words[1], sets)?
+    }
+    if words.len() == 3 && words[0] == "--pack" { return run_together(words[1..])? }
+    if words.len() == 3 && words[0] == "--pieces" { return run_in_pieces(words[1..])? }
+    if words.len() == 2 && words[0] == "--given" { return run_given(words[1])? }
+    if words.len() == 1 && words[0] == "--threads" { return measure_threads()? }
+    if words.len() > 0 && words.len() < 3 && words[0] == "--report" { return report(if words.len() == 2 { words[1] } else { "" })? }
+    fail Failed { why: "usage: compare --measure NAME [SET]... | --threads | --report [WHEN]" }
+}
+
+fn number(word: str) -> u64 fails { Failed } { std.num.parse_u64(word) catch { _ => fail Failed { why: "`$word` is not a number" } } }
+
+fn say(line: str) needs { std.sys.Stdio } fails { Failed } {
+    std.sys.Stdio.write_out("$line\n") catch { e => fail Failed { why: "$e" } }
+}

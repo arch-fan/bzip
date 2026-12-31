@@ -1,0 +1,71 @@
+/// One input, by several threads: each one takes the next piece that nobody has taken, and what they make goes one after another. A piece
+/// knows nothing of the one before, which costs less than 1 % of the size.
+namespace bzip.parallel
+
+/// The most bytes of the input that a piece has: what fits in 16 blocks without compressing, for them to be no more than for the whole input.
+const PIECE: u64 = 16 * bzip.deflate.MOST_RAW
+
+/// How many bytes of the input each piece has. Without copies nothing is lost from one to the next, so they are of half the size: more of those
+/// that go from one thread to another are still in the cache.
+fn piece_size(options: bzip.EncodeOptions) -> u64 { if options.copies { PIECE } else { PIECE / 2 } }
+
+/// How much of what comes out each thread puts together at a time.
+priv const SHARE: u64 = 262144
+
+/// What a piece compresses to, up to a whole byte, and its checksum.
+priv struct Part { index: u64, bytes: Vec<u8>, sum: u32 }
+
+/// The whole file or stream.
+fn compress(input: [u8], options: bzip.EncodeOptions) -> Vec<u8> needs { std.tasks.Tasks } {
+    let piece = piece_size(options)
+    let count = std.num.max((input.len() + piece - 1) / piece, 1)
+    let next = std.sync.Atomic.new(0u64)
+    let made = std.tasks.run_workers(std.num.min(count, std.tasks.Tasks.width()), |_| -> Vec<Part> {
+        let deflater = bzip.deflate.Deflater.new()
+        let own: Vec<Part> = []
+        loop {
+            let index = next.fetch_add(1, .Relaxed)
+            if index >= count { return own }
+            let end = std.num.min((index + 1) * piece, input.len())
+            let sum = bzip.frame.new_sum(options.format)
+            let bytes: Vec<u8> = []
+            deflater.whole(options, input[index * piece..end], index + 1 == count, mut sum, mut bytes)
+            own.push(Part { index, bytes, sum: sum.value })
+        }
+    })
+    // Who has each piece, and which one of its own it is.
+    let places: Vec<(u64, u64)> = Vec.filled(count, (0, 0))
+    for worker in 0..made.len() {
+        for i in 0..made[worker].len() { places[made[worker][i].index] = (worker, i) }
+    }
+    let header: Vec<u8> = []
+    bzip.frame.write_header(options, mut header)
+    // Where each piece starts in what comes out, and where the last one ends.
+    let starts: Vec<u64> = [header.len()]
+    let sum = bzip.frame.new_sum(options.format)
+    for index in 0..count {
+        let (worker, i) = places[index]
+        starts.push(starts[index] + made[worker][i].bytes.len())
+        sum.append(made[worker][i].sum, std.num.min(input.len() - index * piece, piece))
+    }
+    let end = starts[count]
+    let out = Vec.filled(end + bzip.frame.trailer_size(options.format), 0u8)
+    let _ = std.slice.copy_from(mut out[0..header.len()], header)
+    let all = out.view_of_mut()
+    std.tasks.par_for_chunks_mut(mut all[header.len()..end], SHARE, |share, mut own| {
+        let at = header.len() + share * SHARE
+        let index = starts.view_of().partition_point(|start| start <= at) - 1
+        let done: u64 = 0
+        while done < own.len() {
+            let (worker, i) = places[index]
+            let from = at + done - starts[index]
+            let n = std.num.min(starts[index + 1] - at - done, own.len() - done)
+            let _ = std.slice.copy_from(mut own[done..done + n], made[worker][i].bytes[from..from + n])
+            done += n
+            index += 1
+        }
+    })
+    out.truncate(end)
+    bzip.frame.write_trailer(options.format, sum.value, input.len(), mut out)
+    out
+}

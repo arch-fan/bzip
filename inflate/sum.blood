@@ -1,0 +1,211 @@
+/// The checksums of what goes in or comes out: the CRC-32 of gzip and the Adler-32 of zlib.
+namespace bzip.inflate
+
+/// One that is made as the bytes are written: what has just been written is still near.
+@derive(Copy)
+struct Sum {
+    kind: SumKind
+    value: u32
+    /// Up to where it goes.
+    pos: u64 = 0
+}
+
+@derive(Copy, Eq)
+enum SumKind { None, Crc32, Adler32 }
+
+fn Sum.new(kind: SumKind) -> Sum { Sum { kind, value: if kind == .Adler32 { 1 } else { 0 } } }
+
+/// So many bytes, with as many that are written, fit in the first cache.
+priv const ALL_NEAR: u64 = 1 << 14
+
+/// How many bytes of a piece are added up before they are copied: they are still near, and so is where they go, two times.
+const NEAR_ENOUGH: u64 = 1 << 13
+
+/// Goes on with all the bytes of `src`, and copies them to `dst`, that has as many.
+@inline
+fn Sum.add_copy(mut s: Sum, src: [u8], mut dst: [u8]) {
+    if s.kind == .Adler32 || src.len() > ALL_NEAR {
+        s.add_copy_far(src, mut dst)
+        return
+    }
+    if s.kind == .Crc32 { s.value = std.hash.crc32_from(s.value, src) }
+    copy_all(mut dst, src)
+}
+
+/// The same with those that are not near, or with the Adler-32. The CRC-32 is taken of a few at a time, each time from nothing: none of them has to
+/// wait for the one before, so the processor starts the next copy while it still adds up.
+@inline(never)
+@overflow(wrap)
+priv fn Sum.add_copy_far(mut s: Sum, src: [u8], mut dst: [u8]) {
+    match s.kind {
+        .None => {
+            let _ = std.slice.copy_bytes(mut dst, src)
+        }
+        .Adler32 => s.value = adler_copy(s.value, src, mut dst)
+        .Crc32 => {
+            let at: u64 = 0
+            while at + SUMMED <= src.len() {
+                copy_vectors(src[at..at + SUMMED], mut dst[at..at + SUMMED])
+                s.value = after_zeros(s.value) ^ std.hash.crc32_from(0, src[at..at + SUMMED])
+                at += SUMMED
+            }
+            copy_vectors(src[at..], mut dst[at..])
+            s.value = std.hash.crc32_from(s.value, src[at..])
+        }
+    }
+}
+
+/// How many bytes [[Sum.add_copy_far]] takes each time. With 512 the fast cores take less, and the slow ones more. With 1024 it is the other way.
+priv const SUMMED: u64 = 768
+
+/// What a CRC-32 is after [[SUMMED]] zeros, which is what the next bytes are added to. It is [[crc_times]] with the products that the processor has.
+@inline
+@overflow(wrap)
+priv fn after_zeros(crc: u32) -> u32 {
+    let product = crc.to_u64().clmul(ZEROS)
+    // The remainder: 2^64 divided by the polynomial, and the polynomial.
+    let times = (product & 0xffff_ffff).clmul(0x1_f701_1641)
+    ((product ^ (times & 0xffff_ffff).clmul(0x1_db71_0641)) >> 32).to_u32()
+}
+
+/// x^(8 * SUMMED - 1): in the product of two numbers all is one place lower.
+priv const ZEROS: u64 = crc_power(8 * SUMMED - 1).to_u64()
+
+/// Goes on with all the bytes of `src`, and appends them to `out`.
+@overflow(wrap)
+fn Sum.push_copy(mut s: Sum, src: [u8], mut out: Vec<u8>) {
+    let at: u64 = 0
+    s.pos = 0
+    while at < src.len() {
+        let end = std.num.min(at + NEAR_ENOUGH, src.len())
+        s.add(src, end)
+        out.push_bytes(src[at..end])
+        at = end
+    }
+}
+
+/// Copies all of `src`, which `dst` has room for. A byte at a time is what the compiler knows as a copy, and it asks the system for it.
+@inline(never)
+fn copy_all(mut dst: [u8], src: [u8]) {
+    let n = std.num.min(dst.len(), src.len())
+    for i in 0..n { dst[i] = src[i] }
+}
+
+/// Copies all of `src`. With so few bytes, what the system has for it takes longer to start.
+@inline
+@overflow(wrap)
+priv fn copy_vectors(src: [u8], mut dst: [u8]) {
+    let i: u64 = 0
+    while i + 64 <= src.len() {
+        let (low, high) = (std.simd.u8x32.load(src, i), std.simd.u8x32.load(src, i + 32))
+        std.simd.u8x32.store(low, mut dst, i)
+        std.simd.u8x32.store(high, mut dst, i + 32)
+        i += 64
+    }
+    let _ = std.slice.copy_from(mut dst[i..], src[i..])
+}
+
+/// How many bytes are added up before the remainder is taken: no lane goes over its 16 bits, nor the sums over their 32.
+priv const ADLER_TURN: u64 = 5504
+
+/// Continues an Adler-32 with `src`, and copies it to `dst`: the way of `std.compress.deflate.adler32_from`, that only reads.
+@overflow(wrap)
+priv fn adler_copy(before: u32, src: [u8], mut dst: [u8]) -> u32 {
+    let ones = std.simd.i16x16.splat(1)
+    let (value, at): (u32, u64) = (before, 0)
+    // What doesn't fill a vector goes at the end.
+    let whole = src.len() & ~63
+    while at < whole {
+        let n = std.num.min(whole - at, ADLER_TURN)
+        let from = src[at..at + n]
+        // The bytes of each place of the 64, how many there were before each 64, and the sum of that.
+        let zero = std.simd.i16x16.splat(0)
+        let (s0, s1, s2, s3) = (zero, zero, zero, zero)
+        let (all, before_all) = (std.simd.i32x8.splat(0), std.simd.i32x8.splat(0))
+        let i: u64 = 0
+        while i + 64 <= n {
+            std.simd.u8x32.store(std.simd.u8x32.load(from, i), mut dst, at + i)
+            std.simd.u8x32.store(std.simd.u8x32.load(from, i + 32), mut dst, at + i + 32)
+            let v0 = std.simd.i16x16.widen_u8(std.simd.u8x16.load(from, i))
+            let v1 = std.simd.i16x16.widen_u8(std.simd.u8x16.load(from, i + 16))
+            let v2 = std.simd.i16x16.widen_u8(std.simd.u8x16.load(from, i + 32))
+            let v3 = std.simd.i16x16.widen_u8(std.simd.u8x16.load(from, i + 48))
+            before_all += all
+            all += std.simd.i16x16.madd((v0 + v1) + (v2 + v3), ones)
+            s0 += v0
+            s1 += v1
+            s2 += v2
+            s3 += v3
+            i += 64
+        }
+        let by_place = std.simd.i16x16.madd(s0, weights(64)) + std.simd.i16x16.madd(s1, weights(48)) + std.simd.i16x16.madd(s2, weights(32))
+            + std.simd.i16x16.madd(s3, weights(16))
+        let (a, b) = (value & 0xffff, value >> 16)
+        b += n.to_u32() * a + std.simd.i32x8.reduce_add(by_place).to_u32() + (std.simd.i32x8.reduce_add(before_all).to_u32() << 6)
+        a += std.simd.i32x8.reduce_add(all).to_u32()
+        value = b % ADLER << 16 | a % ADLER
+        at += n
+    }
+    let _ = std.slice.copy_from(mut dst[whole..], src[whole..])
+    std.compress.deflate.adler32_from(value, src[whole..])
+}
+
+/// `first` and the 15 numbers below it.
+@inline
+@overflow(wrap)
+priv fn weights(first: i16) -> simd<i16, 16> {
+    std.simd.i16x16.splat(first) - std.simd.i16x16.from_array([0i16, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15])
+}
+
+fn Sum.add(mut s: Sum, dst: [u8], to: u64) {
+    match s.kind {
+        .None => {}
+        .Crc32 => s.value = std.hash.crc32_from(s.value, dst[s.pos..to])
+        .Adler32 => s.value = std.compress.deflate.adler32_from(s.value, dst[s.pos..to])
+    }
+    s.pos = to
+}
+
+/// Goes on with `size` bytes more, whose own checksum is `next`.
+@overflow(wrap)
+fn Sum.append(mut s: Sum, next: u32, size: u64) {
+    if s.kind == .Crc32 { s.value = crc_times(s.value, crc_of_zeros(size)) ^ next }
+    if s.kind == .Adler32 {
+        // The sum of the bytes plus 1, and that of all those sums.
+        let (first, second) = (s.value & 0xffff, s.value >> 16)
+        let (next_first, next_second) = (next & 0xffff, next >> 16)
+        let more = ((size % ADLER.to_u64()).to_u32() * ((first + ADLER - 1) % ADLER) % ADLER + second + next_second) % ADLER
+        s.value = (first + next_first + ADLER - 1) % ADLER | more << 16
+    }
+}
+
+/// The largest prime under 2^16.
+priv const ADLER: u32 = 65521
+/// The polynomial of the CRC-32, with that of the lowest degree in the highest bit.
+priv const CRC: u32 = 0xedb8_8320
+
+/// The product of two polynomials, with bits that count modulo 2, over [[CRC]].
+@overflow(wrap)
+priv fn crc_times(a: u32, b: u32) -> u32 {
+    let (product, power) = (0u32, b)
+    for i in 0..32u32 {
+        if a << i >> 31 == 1 { product ^= power }
+        power = power >> 1 ^ (if power & 1 == 1 { CRC } else { 0 })
+    }
+    product
+}
+
+/// What a CRC is multiplied by when `size` zeros come after.
+@overflow(wrap)
+priv fn crc_of_zeros(size: u64) -> u32 { crc_power(8 * size) }
+
+/// x^n.
+priv fn crc_power(n: u64) -> u32 {
+    let (all, power, left) = (1u32 << 31, 1u32 << 30, n)
+    while left > 0 {
+        if left & 1 == 1 { all = crc_times(all, power) }
+        power = crc_times(power, power)
+        left >>= 1
+    }
+    all
+}

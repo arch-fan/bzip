@@ -1,0 +1,18 @@
+/// The files of the corpus.
+namespace conformance
+
+fn read_file(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Failed } {
+    std.sys.Fs.read(path) catch { e => fail Failed { why: "$e: run tools/corpus" } }
+}
+
+fn file_size(path: str) -> u64 needs { std.sys.Fs } fails { Failed } {
+    let st = std.sys.Fs.stat(path) catch { e => fail Failed { why: "$e: run tools/corpus" } }
+    st.len
+}
+
+/// In the order of their names, for the cases to be the same in every process.
+fn list_files(path: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } fails { Failed } {
+    let all = std.sys.Fs.list(path) catch { e => fail Failed { why: "$e: run tools/corpus" } }
+    all.sort_by { a, b => a.name.cmp(b.name) }
+    all
+}

@@ -1,0 +1,28 @@
+/// Bits after bits.
+namespace bzip.deflate
+
+/// Where the next bit goes. Those that don't make a whole byte wait here, less than 8 of them.
+@derive(Copy)
+struct Writer {
+    waiting: u64
+    count: u64
+    /// The next byte.
+    at: u64
+}
+
+/// What has to be left in the memory after the last byte to write.
+const SLACK: u64 = 8
+
+fn Writer.new() -> Writer { Writer { waiting: 0, count: 0, at: 0 } }
+
+/// Writes the `n` lowest bits of `bits`, which are all that it has: 56 at most.
+@inline(always)
+@overflow(wrap)
+fn Writer.put(mut w: Writer, mut dst: [u8], bits: u64, n: u64) {
+    w.waiting |= bits << w.count
+    w.count += n
+    std.bytes.store_u64_le_slice(mut dst, w.at, w.waiting)
+    w.at += w.count >> 3
+    w.waiting >>= w.count & 56
+    w.count &= 7
+}

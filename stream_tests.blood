@@ -1,0 +1,316 @@
+namespace bzip
+
+/// Compresses `bytes` in pieces, now and then with a flush, and opens it as it comes out: after each flush all of it has to be there.
+fn goes_in_pieces(bytes: [u8], options: EncodeOptions, seed: u64, longest: u64) fails { Error } {
+    let state = seed
+    let e = Encoder.new(options)
+    let d = Decoder.new(options.format, bytes.len())
+    let (all, out, opened): (Vec<u8>, Vec<u8>, Vec<u8>) = ([], [], [])
+    let at: u64 = 0
+    while at < bytes.len() {
+        state = next(state)
+        let n = std.num.min((state >> 20) % longest + 1, bytes.len() - at)
+        e.push(bytes[at..at + n], mut out)
+        at += n
+        let has_flush = state >> 62 == 0
+        if has_flush { e.flush(mut out) }
+        assert d.push(out.view_of(), mut opened)? == out.len()
+        assert opened.view_of() == bytes[0..opened.len()]
+        if has_flush { assert opened.len() == at }
+        all.push_bytes(out.view_of())
+        out.clear()
+    }
+    e.finish(mut out)
+    assert d.push(out.view_of(), mut opened)? == out.len()
+    d.finish()?
+    assert opened.view_of() == bytes
+    all.push_bytes(out.view_of())
+    let whole = Decompressor.new()
+    let again: Vec<u8> = []
+    let _ = whole.decompress_into(all.view_of(), options.format, bytes.len(), mut again)?
+    assert again.view_of() == bytes
+}
+
+test "goes in pieces" {
+    for way in all_ways() {
+        for (seed, longest) in [(1u64, 10u64), (2, 300), (3, 5_000), (4, 30_000)] {
+            let options = EncodeOptions { format: match seed % 3 { 0 => .Gzip, 1 => .Zlib, _ => .Deflate }, ..way }
+            let bytes = words(seed, longest * 30)
+            bytes.push_bytes(disorder(seed, longest * 5))
+            bytes.push_bytes(Vec.filled(longest * 10, 3u8))
+            goes_in_pieces(bytes, options, seed, longest)?
+        }
+    }
+}
+
+test "goes in pieces: three bytes that are after the end only until more come" {
+    for level in 8..MAX_LEVEL + 1 {
+        for seed in 1..40u64 {
+            let bytes = disorder(seed, 9_000)
+            for i in 0..3_000u64 { bytes[i * 3 + seed % 3] = 0 }
+            goes_in_pieces(bytes, EncodeOptions { level: Level(level) }, seed, 40 * seed)?
+        }
+    }
+}
+
+test "goes in pieces: more than what is kept" {
+    for options in all_ways() {
+        let bytes = words(options.level.to_u64(), 400_000)
+        bytes.push_bytes(disorder(options.level.to_u64(), 300_000))
+        goes_in_pieces(bytes, options, 9, 200_000)?
+    }
+}
+
+test "goes in pieces: longer or shorter than what was said" {
+    for level in 1..MAX_LEVEL + 1 {
+        for size_hint in [1u64, 1_000, 5_000, 16_384, 200_000, 10_000_000] {
+            let bytes = words(size_hint, 90_000)
+            // Without long copies, for those of three bytes to be looked for too.
+            let state = size_hint
+            for _ in 0..90_000u64 {
+                state = next(state)
+                bytes.push(if state >> 63 == 0 { 0 } else { (state >> 40).to_u8() })
+            }
+            goes_in_pieces(bytes, EncodeOptions { level: Level(level), size_hint }, size_hint, 50_000)?
+        }
+    }
+}
+
+test "an input without bytes" {
+    for format in [Format.Gzip, .Zlib, .Deflate] {
+        for way in all_ways() {
+            let e = Encoder.new(EncodeOptions { format, ..way })
+            let out: Vec<u8> = []
+            e.push([], mut out)
+            e.flush(mut out)
+            e.finish(mut out)
+            let d = Decompressor.new()
+            let opened: Vec<u8> = []
+            assert d.decompress_into(out.view_of(), format, 0, mut opened)? == 0
+        }
+    }
+}
+
+/// Two gzip files with all that a header can have, and zeros after them.
+priv fn with_everything(bytes: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [0x1f, 0x8b, 8, 2 | 4 | 8 | 16, 1, 2, 3, 4, 0, 3, 5, 0, 1, 0, 2, 0, 3]
+    out.push_bytes("a name\0and a comment\0")
+    let sum = std.hash.crc32(out.view_of())
+    out.push_u16_le(sum.to_u16())
+    let _ = compress_into(bytes, EncodeOptions { format: .Deflate }, mut out)
+    out.push_u32_le(std.hash.crc32(bytes))
+    out.push_u32_le(bytes.len().to_u32())
+    let _ = compress_into(bytes, EncodeOptions.standard(), mut out)
+    out.push_bytes([0, 0, 0])
+    out
+}
+
+test "opens files one after another, and headers with everything" {
+    let bytes = words(5, 3_000)
+    let gz = with_everything(bytes)
+    let twice = bytes.clone()
+    twice.push_bytes(bytes)
+    assert decompress(gz, twice.len())? == twice
+    for step in [1u64, 2, 7, 100, 5_000] {
+        let d = Decoder.new(.Gzip, twice.len())
+        let out: Vec<u8> = []
+        let at: u64 = 0
+        while at < gz.len() {
+            let end = std.num.min(at + step, gz.len())
+            assert d.push(gz[at..end], mut out)? == end - at
+            at = end
+        }
+        d.finish()?
+        assert out == twice
+    }
+}
+
+/// What it fails with, or none.
+priv fn why(gz: [u8], format: Format, max_out: u64) -> Option<Error> {
+    let d = Decompressor.new()
+    let out: Vec<u8> = [1]
+    let error: Option<Error> = .None
+    let size = d.decompress_into(gz, format, max_out, mut out) catch {
+        e => {
+            error = .Some(e)
+            0
+        }
+    }
+    assert out.len() == size + 1
+    // In pieces it has to say the same.
+    let s = Decoder.new(format, max_out)
+    let other: Vec<u8> = []
+    let again: Option<Error> = .None
+    for i in 0..(gz.len() + 96) / 97 {
+        let _: u64 = s.push(gz[i * 97..std.num.min(gz.len(), i * 97 + 97)], mut other) catch {
+            e => {
+                again = .Some(e)
+                0
+            }
+        }
+        if again.is_some() { break }
+    }
+    if again.is_none() {
+        s.finish() catch { e => { again = .Some(e) } }
+    }
+    assert again.is_some() == error.is_some()
+    assert other.len() <= max_out
+    error
+}
+
+test "gives no more than what it is allowed to" {
+    for bytes in [words(3, 100_000), Vec.filled(100_000, 0u8), disorder(3, 100_000)] {
+        for format in [Format.Gzip, .Zlib, .Deflate] {
+            let packed = compress_with_options(bytes, EncodeOptions { format })
+            assert why(packed, format, bytes.len()) == .None
+            assert why(packed, format, bytes.len() - 1) == .Some(.OutputTooLarge)
+            assert why(packed, format, 10) == .Some(.OutputTooLarge)
+            assert why(packed, format, 0) == .Some(.OutputTooLarge)
+        }
+    }
+}
+
+test "says that it ends before its end" {
+    let bytes = words(7, 2_000)
+    for format in [Format.Gzip, .Zlib, .Deflate] {
+        let packed = compress_with_options(bytes, EncodeOptions { format })
+        for n in 0..packed.len() { assert why(packed.view_of()[0..n], format, bytes.len()) == .Some(.Truncated) }
+    }
+}
+
+test "refuses what is broken" {
+    let small = words(11, 5_000)
+    small.push_bytes(disorder(1, 300))
+    let state: u64 = 1
+    for level in [0u8, 1, 3, 6, 9] {
+        for format in [Format.Gzip, .Zlib, .Deflate] {
+            let packed = compress_with_options(small, EncodeOptions { level: Level(level), format })
+            for _ in 0..500u64 {
+                let broken = packed.clone()
+                for _ in 0..1 + (state >> 60) {
+                    state = next(state)
+                    let at = (state >> 30) % broken.len()
+                    broken[at] = broken[at] ^ (1u64 << (state >> 61)).to_u8()
+                }
+                // Without a checksum it can be something else.
+                let error = why(broken, format, 20_000)
+                if broken != packed && format != .Deflate { assert error.is_some() || broken.view_of()[0..10] != packed.view_of()[0..10] }
+            }
+        }
+    }
+}
+
+test "refuses what is not of the format" {
+    assert why([], .Gzip, 10) == .Some(.Truncated)
+    assert why([0x1f, 0x8c], .Gzip, 10) == .Some(.BadHeader)
+    assert why("PK and so on", .Gzip, 10) == .Some(.BadHeader)
+    // With a dictionary, and with a window of 64 KiB.
+    assert why([0x78, 0x20], .Zlib, 10) == .Some(.BadHeader)
+    assert why([0x88, 0x1c], .Zlib, 10) == .Some(.BadHeader)
+    // A block of a kind that there is not.
+    assert why([7, 0, 0, 0], .Deflate, 10) == .Some(.Corrupt)
+    // A copy from before the start.
+    assert why([0x63, 0x00, 0x42, 0x00], .Deflate, 100).is_some()
+    // The same where there is another file before, whose bytes it would copy.
+    let two = compress("aaaa")
+    two.push_bytes([0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 255, 3, 2, 0, 0x2d, 0x73, 7, 0xf0, 3, 0, 0, 0])
+    assert why(two, .Gzip, 100) == .Some(.Corrupt)
+}
+
+/// What one thread gets out of `gz` in chunks of `longest` bytes, and why it ends.
+fn open_alone(gz: [u8], format: Format, max_out: u64, longest: u64) -> (Vec<u8>, Option<Error>) {
+    let d = Decoder.new(format, max_out)
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while at < gz.len() {
+        let end = std.num.min(at + longest, gz.len())
+        let _: u64 = d.push(gz[at..end], mut out) catch { e => return (move out, .Some(e)) }
+        at = end
+    }
+    d.finish() catch { e => return (move out, .Some(e)) }
+    (move out, .None)
+}
+
+test "one thread gives the same bytes before an error with any pieces" {
+    let bytes = words(5, 60_000)
+    bytes.push_bytes(disorder(5, 3000))
+    let whole = compress(bytes)
+    let state: u64 = 1
+    for _ in 0..200u64 {
+        state = next(state)
+        let stream = whole.clone()
+        let at = (state >> 20) % stream.len()
+        stream[at] = stream[at] ^ (1u8 << (state >> 60).to_u8() % 8)
+        let (want, why) = open_alone(stream, .Gzip, bytes.len(), stream.len())
+        for longest in [1u64, 7, 300] {
+            let (got, error) = open_alone(stream, .Gzip, bytes.len(), longest)
+            assert error == why
+            assert got == want
+        }
+    }
+}
+
+test "an encoder that starts again writes the same as a new one" {
+    for way in all_ways() {
+        for format in [Format.Gzip, .Zlib, .Deflate] {
+            let options = EncodeOptions { format, ..way }
+            let e = Encoder.new(options)
+            for size in [5_000u64, 0, 300_000, 1, 90_000] {
+                let bytes = words(size, size)
+                let (again, fresh): (Vec<u8>, Vec<u8>) = ([], [])
+                let other = Encoder.new(options)
+                for (from, to) in [(0u64, size / 3), (size / 3, size)] {
+                    e.push(bytes[from..to], mut again)
+                    other.push(bytes[from..to], mut fresh)
+                    // What waits for its block has to go too.
+                    if size == 90_000 {
+                        e.flush(mut again)
+                        other.flush(mut fresh)
+                    }
+                }
+                e.restart(mut again)
+                other.finish(mut fresh)
+                assert again == fresh
+            }
+        }
+    }
+}
+
+test "an encoder that starts again does not look at what there was before" {
+    // With each of these, the search took something else when what was before the start was not zeros.
+    for (level, seed) in [(3u8, 508u64), (4, 102)] {
+        let options = EncodeOptions { level: Level(level) }
+        let (e, other) = (Encoder.new(options), Encoder.new(options))
+        let (again, fresh): (Vec<u8>, Vec<u8>) = ([], [])
+        e.push(words(1, 400_000), mut again)
+        e.restart(mut again)
+        again.clear()
+        e.push(words(seed, 3000), mut again)
+        e.restart(mut again)
+        other.push(words(seed, 3000), mut fresh)
+        other.finish(mut fresh)
+        assert again == fresh
+    }
+}
+
+test "a decoder that starts again opens the same as a new one" {
+    for format in [Format.Gzip, .Zlib, .Deflate] {
+        let d = Decoder.new(format, 300_000)
+        for size in [90_000u64, 0, 300_000, 10] {
+            let bytes = words(size, size)
+            let packed = compress_with_options(bytes, EncodeOptions { format })
+            // Whole, cut short, broken, and with more than what can come out.
+            for i in 0..4u64 {
+                let stream = packed.clone()
+                if i == 1 { stream.truncate(stream.len() / 2) }
+                if i == 2 { stream[stream.len() / 2] ^= 0x55 }
+                let other = Decoder.new(format, if i == 3 { 5 } else { 300_000 })
+                let (again, fresh): (Vec<u8>, Vec<u8>) = ([], [])
+                assert (try d.push(stream, mut again)) == (try other.push(stream, mut fresh))
+                assert again == fresh
+                // What is wrong with this one says nothing of the next one.
+                assert (try d.restart(if i == 2 { 5 } else { 300_000 })) == (try other.finish())
+            }
+        }
+    }
+}

@@ -1,0 +1,227 @@
+/// The search of the fast levels.
+///
+/// It goes by parts, and each part twice: first, for every place, where the same bytes were last, and then [[Walks]] from a copy to the
+/// next one.
+namespace bzip.deflate
+
+/// Where the search leaves what it finds.
+struct Fast {
+    effort: FastEffort
+    /// The table, of which only 2^`bits` entries are used.
+    table: Vec<u32>
+    bits: u64
+    /// For each place of the part, how far the copy that starts there is, minus 1.
+    backs: Vec<u32>
+    /// How near it is, to choose among those of some places: the size of the window minus the distance, or 0, in two bytes.
+    nears: Vec<u8>
+    walks: Walks
+    /// Whether the last part had few tokens, and long, and whether the one before was searched as if so.
+    is_long: bool
+    was_long: bool
+}
+
+/// What the search does.
+@derive(Copy)
+priv struct FastEffort {
+    /// The bits of the table for a large input.
+    bits: u64
+    way: Way
+    /// How many bytes the tokens of a part have to have, one with another, for the next one to be searched as those that repeat themselves.
+    few_tokens: u64
+}
+
+/// How many bytes they have to have for it to go on so. They are fewer because each change makes the table again.
+priv const STILL_FEW: u64 = 8
+
+/// What to look at in each place.
+@derive(Copy, Eq)
+enum Way {
+    /// The last copy, and only from some places.
+    Sparse
+    /// The last copy.
+    Greedy
+    /// The last ones of four places in a row, to take the one that is worth the most.
+    PickedFew
+    /// Those of eight places.
+    Picked
+}
+
+priv fn fast_effort_of(level: u8) -> FastEffort {
+    match level {
+        1 => FastEffort { bits: 13, way: .Sparse, few_tokens: 12 }
+        2 => FastEffort { bits: 14, way: .Greedy, few_tokens: 16 }
+        3 => FastEffort { bits: 15, way: .PickedFew, few_tokens: 20 }
+        _ => FastEffort { bits: 16, way: .Picked, few_tokens: 32 }
+    }
+}
+
+fn Fast.new() -> Fast {
+    Fast {
+        effort: fast_effort_of(1), table: [], bits: 1, backs: [], nears: [], walks: Walks.new(), is_long: false, was_long: false,
+    }
+}
+
+/// Forgets what it had, for an input of `size` bytes.
+fn Fast.restart(mut f: Fast, level: u8, size: u64) {
+    f.effort = fast_effort_of(level)
+    f.is_long = false
+    f.was_long = false
+    // Emptying the table takes long for a small input, and with one in each two places a smaller one is enough.
+    f.bits = bits_for(if f.effort.way == .Sparse { size / 4 } else { size }, f.effort.bits)
+    clear(mut f.table, f.bits)
+    f.walks.restart()
+    if f.effort.way == .Picked || f.effort.way == .PickedFew {
+        if f.nears.is_empty() { f.nears = Vec.filled(NEARS, 0) }
+    } else if f.backs.is_empty() {
+        f.backs = Vec.filled(PART, 0)
+    }
+}
+
+/// Appends to `tokens`, from `start` on, those of the `size` bytes of the part in the middle of `around`, which has `at` bytes
+/// before it in the input, and `left` from its start on. The first `done` ones are already in the last copy. Returns how many
+/// bytes of what comes after are in this one, and where the tokens end.
+fn Fast.part(mut f: Fast, around: [u8], at: u64, size: u64, left: u64, done: u64, mut tokens: [u32], start: u64) -> (u64, u64) {
+    let table = f.table.view_of_mut()
+    if f.is_long != f.was_long {
+        // The other search looks at more bytes, or at fewer, so what there is in the table is of no use to it.
+        refill(around, at, f.is_long, mut table[0..1 << f.bits])
+        f.was_long = f.is_long
+    }
+    let (end, made) = if f.is_long {
+        chase(around, at, size, done, mut table[0..1 << f.bits], mut tokens, start)
+    } else if f.effort.way == .Picked || f.effort.way == .PickedFew {
+        let nears = f.nears.view_of_mut()
+        find_nears(around, at, size, mut table[0..1 << f.bits], mut nears, mut f.walks.marks)
+        std.slice.fill(mut nears[size * 2..size * 2 + 16], 0)
+        f.walks.go_picking(around, at, size, f.effort.way == .Picked, f.nears)
+        f.walks.join(around, size, left, done, mut tokens, start)
+    } else {
+        let backs = f.backs.view_of_mut()
+        if f.effort.way == .Sparse {
+            find_sparse(around, at, size, mut table[0..1 << f.bits], mut backs, mut f.walks.marks)
+        } else {
+            find_marked(around, at, size, mut table[0..1 << f.bits], mut backs, mut f.walks.marks)
+        }
+        f.walks.go(around, at, size, f.effort.way == .Sparse, f.backs)
+        f.walks.join(around, size, left, done, mut tokens, start)
+    }
+    f.is_long = (made - start) * (if f.is_long { STILL_FEW } else { f.effort.few_tokens }) < size
+    if end > left { return (left - size, cut(around, left, end - left, mut tokens, made)) }
+    (end - size, made)
+}
+
+/// The search of a part that repeats itself for long: from a copy to the next one, without looking at what is inside. What it leaves in the
+/// table is around where each copy ends, since what comes there is new.
+///
+/// To go two places at a time, the best place to start a copy at from one after another, and to look after a copy where another one can go on
+/// with it, are from Blood's standard library: see LICENSE.std.
+@inline(never)
+@overflow(wrap)
+priv fn chase(around: [u8], at: u64, size: u64, done: u64, mut table: [u32], mut tokens: [u32], start: u64) -> (u64, u64) {
+    if around.len() < AROUND || size > PART || table.len() < 2 || done >= size { return (done, start) }
+    let place = done
+    let made = start
+    // How far the last copy is, minus 1, if what comes next can go on with it. The farthest ones have one bit more than what the token says.
+    let before = if start > 0 { tokens[start - 1] } else { 0 }
+    let last = if before & 511 >= 256 && before >> 24 < 29 { before >> 9 & 0x3fff } else { NOWHERE }
+    let one = leave_at(around, at, place, mut table)
+    let two = leave_at(around, at, place + 1, mut table)
+    if last != NOWHERE && std.bytes.load_u64_le(around, spot(place)) == std.bytes.load_u64_le(around, spot(place) - 1 - last.to_u64()) { one = last }
+    while place < size {
+        let has_one = one < WINDOW.to_u32()
+        let back = if has_one { one } else { two }
+        let more = if has_one { 0u64 } else { 1u64 }
+        let length = length_at(around, place + more, back)
+        if length < 4 {
+            tokens[made] = pair_token(around, place)
+            made += 1
+            place += 2
+            one = leave_at(around, at, place, mut table)
+            two = leave_at(around, at, place + 1, mut table)
+            continue
+        }
+        if length < ENOUGH {
+            let after = if has_one { two } else { leave_at(around, at, place + 2, mut table) }
+            let other = length_at(around, place + more + 1, after)
+            if other > length {
+                length = other
+                back = after
+                more += 1
+            }
+        }
+        if length == 32 { length = same_bytes(around, spot(place + more), back.to_u64() + 1, 32).to_u32() }
+        tokens[made] = if more == 2 { pair_token(around, place) } else { around[spot(place)].to_u32() }
+        made += (more + 1) / 2
+        tokens[made] = copy_token(length, back)
+        made += 1
+        place += more + length.to_u64()
+        let _ = leave_at(around, at, place - 2, mut table)
+        let _ = leave_at(around, at, place - 1, mut table)
+        one = leave_at(around, at, place, mut table)
+        two = leave_at(around, at, place + 1, mut table)
+        // Most times what comes after a copy that is as long as they can be goes on with it.
+        if length == LONGEST.to_u32() { one = back }
+    }
+    (place, made)
+}
+
+/// What is said to be how far a copy is, minus 1, where there is none.
+priv const NOWHERE: u32 = 0xffff_ffff
+/// From how many bytes on the next place is not looked at.
+priv const ENOUGH: u32 = 24
+
+/// As [[back_of]] for that place of the part, with a longer key.
+@inline(always)
+@overflow(wrap)
+priv fn leave_at(around: [u8], at: u64, place: u64, mut table: [u32]) -> u32 {
+    long_back_of(std.bytes.load_u64_le(around, spot(place)), (at + place).to_u32(), mut table)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn long_back_of(bytes: u64, place: u32, mut table: [u32]) -> u32 {
+    let mixed = (bytes << LONG_KEY) * 0x9e37_79b1_85eb_ca87
+    let entry = ((mixed >> 16).to_u32() & 0xffff_0000) + place
+    let slot = (mixed >> 48) & (table.len() - 1)
+    let old = table[slot]
+    table[slot] = entry
+    entry - old - 1
+}
+
+/// How many bits of the eight bytes from a place on are not in the key.
+priv const LONG_KEY: u64 = 8
+
+/// Puts in the table the places of the window before the part, one in each four.
+@inline(never)
+@overflow(wrap)
+priv fn refill(around: [u8], at: u64, is_long: bool, mut table: [u32]) {
+    if around.len() < AROUND || table.len() < 2 { return }
+    let left = std.num.min(at, WINDOW)
+    while left >= 4 {
+        let (bytes, place) = (std.bytes.load_u64_le(around, BEFORE - left), (at - left).to_u32())
+        let _ = if is_long { long_back_of(bytes, place, mut table) } else { back_of(bytes, place, mut table) }
+        left -= 4
+    }
+}
+
+/// Where that place is in `around`: a copy can end so much after the part.
+@inline(always)
+@overflow(wrap)
+priv fn spot(place: u64) -> u64 { BEFORE + std.num.min(place, PART + LONGEST) }
+
+/// The token of two literals.
+@inline(always)
+@overflow(wrap)
+priv fn pair_token(around: [u8], place: u64) -> u32 {
+    let two = std.bytes.load_u32_le(around, spot(place))
+    two & 255 | PAIR | (two >> 8 & 255) << 24
+}
+
+/// How many of the first 32 bytes are those of the copy.
+@inline(always)
+@overflow(wrap)
+priv fn length_at(around: [u8], place: u64, back: u32) -> u32 {
+    if back >= WINDOW.to_u32() { return 0 }
+    let from = spot(place)
+    (~(std.simd.u8x32.load(around, from) == std.simd.u8x32.load(around, from - 1 - back.to_u64())).bitmask()).trailing_zeros()
+}

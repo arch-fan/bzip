@@ -1,0 +1,364 @@
+/// Writes what was measured: three parts of the README, docs/benchmarks.md and the charts of both.
+namespace compare
+
+/// Each kind of core, with the name that its measures have.
+const CORES: [(str, str); 2] = [("fast", "a fast core"), ("slow", "a slow core")]
+
+/// The end of each part of the README that is written here. Its start has the name of the part.
+priv const TO: str = "<!-- to here -->"
+
+/// `when` says which version was measured, and when.
+fn report(when: str) needs { std.sys.Fs, std.sys.Stdio } fails { Failed } {
+    let cores: Vec<Bench> = []
+    for (name, title) in CORES { cores.push(core_of(name, title)?) }
+    let together = Bench { name: THREADS.clone(), title: "all the threads", sets: [TOGETHER.clone()], rivals: teams(), rows: load(THREADS)? }
+    for core in cores { check(core)? }
+    check(together)?
+    let machine = machine_name()
+    let where_and_when = "Measured on an $machine${if when.is_empty() { "" } else { ", $when" }}."
+    let readme = std.text.from_utf8_lossy(std.sys.Fs.read("README.md") catch { e => fail Failed { why: "README.md: $e" } })
+    readme = with_part(readme, "charts", summary(cores, together, where_and_when))?
+    readme = with_part(readme, "levels", levels(cores[0]))?
+    write_file("README.md", with_part(readme, "losses", losses(cores, together))?)?
+    write_file("docs/benchmarks.md", details(cores, together, where_and_when))?
+    for theme in THEMES {
+        write_file("docs/compress-${theme.name}.svg", draw_packers(cores[0], theme, machine))?
+        write_file("docs/decompress-${theme.name}.svg", draw_openers(cores[0], theme, machine))?
+        write_file("docs/threads-${theme.name}.svg", draw_teams(together, theme, machine))?
+        write_file("docs/levels-${theme.name}.svg", draw_levels(cores[0], theme, machine))?
+    }
+}
+
+/// The README with another text in one of its parts.
+priv fn with_part(readme: str, name: str, text: str) -> str fails { Failed } {
+    let mark = "<!-- tools/readme-tables: $name, from here -->\n"
+    let from = readme.find(mark) catch { _ => fail Failed { why: "README.md has no place for the $name" } }
+    let to = readme.find_from(TO, from) catch { _ => fail Failed { why: "README.md has no end of the $name" } }
+    "${readme[..from + mark.len()]}\n$text\n${readme[to..]}"
+}
+
+/// What was measured on a kind of core.
+priv fn core_of(name: str, title: str) -> Bench needs { std.sys.Fs } fails { Failed } {
+    let sets: Vec<str> = []
+    for set in SETS { sets.push(set.clone()) }
+    Bench { name: name.clone(), title: title.clone(), sets: move sets, rivals: rivals(), rows: load(name)? }
+}
+
+/// Fails if this library was not measured, and says who else was not: the tables only say it one by one.
+priv fn check(b: Bench) needs { std.sys.Stdio } fails { Failed } {
+    for set in b.sets {
+        for rival in b.rivals {
+            for level in rival.levels.split(" ") {
+                if row_of(b.rows, set, rival.who, level) is .Some(_) { continue }
+                let what = "${rival.name} $level, with $set files on ${b.title}"
+                if rival.who == "ours" { fail Failed { why: "$what: not measured" } }
+                std.sys.Stdio.eprintln("not measured: $what")
+            }
+        }
+    }
+}
+
+/// The name of the processor, without its marks.
+priv fn machine_name() -> str needs { std.sys.Fs } {
+    let text = std.text.from_utf8_lossy(std.sys.Fs.read("/proc/cpuinfo") ?? [])
+    for line in text.lines() {
+        if !line.starts_with("model name") { continue }
+        let name = line.split(":")[1].replace("(R)", "").replace("(TM)", "")
+        return name.split(" CPU @")[0].trim()
+    }
+    "unknown processor"
+}
+
+priv fn write_file(path: str, text: str) needs { std.sys.Fs } fails { Failed } {
+    std.sys.Fs.write(path, std.bytes.of_str(text)) catch { e => fail Failed { why: "$path: $e" } }
+}
+
+/// What the README says of who is faster.
+priv fn summary(cores: Vec<Bench>, together: Bench, where_and_when: str) -> str {
+    let text = picture("docs/", "compress", "Speed of every library to leave no more of the Silesia corpus than gzip does by default: ${podium(gzip_race(cores[0]))}.")
+    text.push(picture("docs/", "decompress", "Speed of every library to decompress the Silesia corpus: ${podium(open_race(cores[0], CHARTED))}."))
+    let threads = "To compress: ${podium(team_race(together))}. To decompress: ${podium(open_race(together, TOGETHER))}."
+    text.push(picture("docs/", "threads", "Speed of the programs that work with all the threads, with the Silesia corpus. $threads"))
+    text.push("${verdict(cores, together, "#where-it-does-not-win")}\n\nThe charts are of the [Silesia corpus](https://sun.aei.polsl.pl/~sdeor/index.php?page=silesia). ")
+    text.push("$where_and_when\n[Every figure](docs/benchmarks.md), with other files and on a slow core too, and [how it is measured](docs/measuring.md).\n")
+    text
+}
+
+/// The levels that the README has: the ends, the usual one and those between them.
+priv const SOME_LEVELS: [(str, str); 7] = [
+    ("0", "What is compressed already: it only wraps it"), (NO_COPIES, "Samples of a picture or of a sound"), ("1", "Data that is made and sent once"),
+    ("4", "The same, a bit smaller"), ("6", "The usual: it is the default"), ("9", "Files that are sent many times"), ("12", "The smallest, whatever it takes"),
+]
+
+/// How much some levels leave, and how fast.
+priv fn levels(b: Bench) -> str {
+    let text = "How much of the Silesia corpus is left, and at how many MB/s:\n\n| Level | % left | MB/s | Good for |\n| --- | ---: | ---: | --- |\n"
+    for (level, use) in SOME_LEVELS {
+        let .Some(i) = row_of(b.rows, CHARTED, "ours", level) else { continue }
+        let name = if level == NO_COPIES { "`copies: false`" } else { level }
+        text.push("| $name | ${decimals(part_of(b.rows, i), 1)} | ${decimals_of_speed(speed_of(b.rows, i))} | $use |\n")
+    }
+    text
+}
+
+/// Every table that puts all the libraries together.
+priv fn tables(cores: Vec<Bench>, together: Bench) -> str {
+    let text = "\n## To compress\n\nHow many times faster it is than each level of the others, from the one where it does the worst to the one where it does the best. Each "
+    text.push("level goes against the fastest one of this library that leaves no more bytes. Under 1.00×, the other one is faster. Level 0, that only stores, [is apart](#to-store).\n\n")
+    text.push("${head(cores)} Memory |\n${rule(cores)} ---: |\n")
+    for rival in rivals() {
+        text.push("| ${rival.name} |")
+        for core in cores { for set in SETS { text.push(" ${if rival.who == "ours" { "" } else { range_of(core, set, rival, false) }} |") } }
+        let memory: Vec<u64> = []
+        for core in cores { memory.append_move(memory_in(core, rival)) }
+        text.push(" ${memory_range(move memory)} |\n")
+    }
+    text.push(stored(cores, together))
+    text.push("\n## To decompress\n\nWhat `gzip` leaves by default, in MB/s, and how many times faster this one is:\n\n")
+    text.push("${head(cores)} Memory |\n${rule(cores)} ---: |\n")
+    for rival in rivals() {
+        let memory: u64 = 0
+        let cells = ""
+        for core in cores {
+            for set in SETS {
+                let .Some(i) = row_of(core.rows, set, rival.who, OPEN) else { cells.push(" |"); continue }
+                memory = std.num.max(memory, core.rows[i].kib)
+                cells.push(" ${open_cell(core.rows, i)} |")
+            }
+        }
+        if memory > 0 { text.push("| ${rival.name} |$cells ${memory_of(memory)} |\n") }
+    }
+    text.push("\n## With several threads\n\nWhole programs, from a file to nowhere, with the threads that each one wants, and the Silesia corpus in one file. ")
+    text.push("All of them write it in pieces. The first row also reads it in pieces, with one thread for all the others, as pigz and pgzip do, and it ")
+    text.push("goes against those two. In the second one the file is mapped to memory and each thread reads its part, as those of rapidgzip do, and it goes ")
+    text.push("against that one. The third one is what this library does all at once, with the whole output in memory: nobody is compared with it. The ")
+    text.push("memory of the last two counts what they have read of the file, which the system can take back.\n\n")
+    text.push("| | To compress: how many times faster this one is | Memory | To decompress, MB/s | Memory |\n| --- | ---: | ---: | ---: | ---: |\n")
+    for team in teams() {
+        let open = row_of(together.rows, TOGETHER, team.who, OPEN)
+        text.push("| ${team.name} | ${if team.who == "ours" || team.levels == OPEN { "" } else { range_of(together, TOGETHER, team, false) }} |")
+        text.push(" ${if team.levels == OPEN { "" } else { memory_range(memory_in(together, team)) }} |")
+        text.push(" ${if open is .Some(i) { "${open_cell(together.rows, i)} | ${memory_of(together.rows[i].kib)}" } else { "$NOT_MEASURED |" }} |\n")
+    }
+    text.push("\n## Its levels\n\nHow much of the input they leave, and at how many MB/s, with one thread on a fast core:\n\n")
+    text.push("| Level | Small | MB/s | Medium | MB/s | Large | MB/s | Memory |\n| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n")
+    let rows = cores[0].rows
+    for level in rivals()[0].levels.split(" ") {
+        if level == OPEN { continue }
+        let kib: u64 = 0
+        text.push("| ${level_name(level)} |")
+        for set in SETS {
+            let .Some(i) = row_of(rows, set, "ours", level) else { continue }
+            kib = std.num.max(kib, rows[i].kib)
+            text.push(" ${percent_of(rows, i)} | ${decimals_of_speed(speed_of(rows, i))} |")
+        }
+        text.push(" ${memory_of(kib)} |\n")
+    }
+    text
+}
+
+/// A chart, in the colours of whoever reads. `docs` is where the images are.
+priv fn picture(docs: str, name: str, alt: str) -> str {
+    let source = "<source media=\"(prefers-color-scheme: dark)\" srcset=\"$docs$name-dark.svg\">"
+    "<picture>\n  $source\n  <img alt=\"$alt\" src=\"$docs$name-light.svg\">\n</picture>\n\n"
+}
+
+/// How it goes in the chart of every level.
+priv fn charted_score(b: Bench) -> str {
+    let (all, wins) = (0u64, 0u64)
+    for rival in b.others() {
+        for i in charted(b.rows, rival) {
+            all += 1
+            if outcome_of(times_of(b.rows, i)) == .Win { wins += 1 }
+        }
+    }
+    "The size and the speed of every level, with the Silesia corpus: this library is faster than $wins of the $all of the others and leaves no more than them."
+}
+
+/// The first row of a table with a column for each set on each kind of core, and the one that goes under it.
+priv fn head(cores: Vec<Bench>) -> str {
+    let text = "| |"
+    for core in cores { for set in SETS { text.push(" $set, ${core.name} core |") } }
+    text
+}
+
+priv fn rule(cores: Vec<Bench>) -> str { "| --- |${" ---: |".repeat(cores.len() * SETS.len())}" }
+
+priv const NOT_MEASURED: str = "not measured"
+
+/// How it goes at level 0, against each one that has it. Nothing if none was measured.
+priv fn stored(cores: Vec<Bench>, together: Bench) -> str {
+    let rows = ""
+    for rival in rivals() {
+        let cells: Vec<str> = []
+        for core in cores { for set in SETS { cells.push(range_of(core, set, rival, true)) } }
+        if rival.who != "ours" && cells.any({ c => c != NOT_MEASURED }) { rows.push("| ${rival.name} | ${std.text.join(cells, " | ")} |\n") }
+    }
+    if rows.is_empty() { return rows }
+    let text = "\n## To store\n\nLevel 0 doesn't compress: it copies the bytes, adds them up and puts gzip around. How many times faster this one is:\n\n"
+    text.push("${head(cores)}\n${rule(cores)}\n$rows")
+    let teams: Vec<str> = []
+    for team in together.others() {
+        let times = range_of(together, TOGETHER, team, true)
+        if times != NOT_MEASURED { teams.push("$times against ${team.short()}") }
+    }
+    if !teams.is_empty() { text.push("\nWith all the threads: ${listed(teams)}.\n") }
+    text
+}
+
+/// From how many times to how many times faster this library is than the levels of another one that store, or than the others, and which of them no
+/// level of this one is as small as.
+priv fn range_of(b: Bench, set: str, rival: Rival, is_store: bool) -> str {
+    let (least, most) = (std.f64.INFINITY, 0.0f64)
+    let smaller: Vec<str> = []
+    for level in rival.levels.split(" ") {
+        if level == OPEN || is_stored(rival.who, level) != is_store { continue }
+        let .Some(i) = row_of(b.rows, set, rival.who, level) else { continue }
+        let .Some(times) = times_of(b.rows, i) else { smaller.push(level.clone()); continue }
+        least = std.f64.min(least, times)
+        most = std.f64.max(most, times)
+    }
+    let parts: Vec<str> = []
+    if most > 0.0 { parts.push(if least == most { times_text(most) } else { "${decimals_of_times(least)} – ${times_text(most)}" }) }
+    if !smaller.is_empty() { parts.push("smaller than any at ${listed(smaller)}") }
+    if parts.is_empty() { NOT_MEASURED.clone() } else { std.text.join(parts, ", ") }
+}
+
+/// How fast it decompresses.
+priv fn open_cell(rows: Vec<Row>, i: u64) -> str {
+    let speed = decimals_of_speed(speed_of(rows, i))
+    if rows[i].who == "ours" { return "**$speed**" }
+    if times_of(rows, i) is .Some(x) { "$speed (${times_text(x)})" } else { speed }
+}
+
+/// How much memory each level of a library that compresses takes.
+priv fn memory_in(b: Bench, rival: Rival) -> Vec<u64> { [r.kib for r in b.rows if r.who == rival.who && r.level != OPEN && !is_stored(r.who, r.level)] }
+
+/// The least and the most of them.
+priv fn memory_range(move kibs: Vec<u64>) -> str {
+    if kibs.is_empty() { return NOT_MEASURED.clone() }
+    kibs.sort()
+    "${decimals(kibs[0].to_f64() / 1024.0, 1)} – ${memory_of(kibs[kibs.len() - 1])}"
+}
+
+/// What the README says of where this library loses, with what needs something of Blood first.
+priv fn losses(cores: Vec<Bench>, together: Bench) -> str {
+    let benches = cores.clone()
+    benches.push(together.clone())
+    let all = losses_in(benches)
+    let text = if all.is_empty() { "It loses none of the comparisons.\n" } else { "| Where | Who is faster | What it would take |\n| --- | --- | --- |\n" }
+    for is_of_blood in [true, false] {
+        for loss in all {
+            if loss.remedy.is_of_blood != is_of_blood { continue }
+            let winners = std.text.join(["${w.name}, ${listed(w.times)}" for w in loss.winners], "; ")
+            text.push("| ${loss.what} | $winners | **${if is_of_blood { "Blood" } else { "Here" }}**: ${loss.remedy.text} |\n")
+        }
+    }
+    let t = Tally {}
+    for b in benches { for set in b.sets { for is_open in [false, true] { t.add(b, set, is_open) } } }
+    if t.draws > 0 { text.push("\nWhat it draws, with less than ${decimals(DRAW * 100.0, 0)} % of difference, is in [every figure](docs/benchmarks.md#where-it-does-not-win).\n") }
+    text
+}
+
+/// Every comparison that this library does not win, one by one. Nothing if there is none.
+priv fn not_won(benches: Vec<Bench>) -> str {
+    let rows = ""
+    for b in benches { rows.push(losses_of(b)) }
+    if rows.is_empty() { return rows }
+    let text = "\n## Where it does not win\n\nHow many times faster the other one is than the level of this library that it goes against. "
+    text.push("Less than ${decimals(DRAW * 100.0, 0)} % of difference, either way, is a draw.\n\n")
+    text.push("| | Files | On | |\n| --- | --- | --- | ---: |\n$rows")
+    text
+}
+
+priv fn losses_of(b: Bench) -> str {
+    let text = ""
+    for rival in b.others() {
+        for level in rival.levels.split(" ") {
+            for set in b.sets {
+                let .Some(i) = row_of(b.rows, set, rival.who, level) else { continue }
+                let times = times_of(b.rows, i)
+                let outcome = outcome_of(times)
+                if outcome == .Win { continue }
+                let what = if level == OPEN { "to decompress" } else { "level $level" }
+                let much = if times is .Some(x) { "${if outcome == .Draw { "a draw, " } else { "" }}${times_text(1.0 / x)}" } else { smaller_by(b.rows, i) }
+                text.push("| ${rival.name}, $what | $set | ${b.title} | $much |\n")
+            }
+        }
+    }
+    text
+}
+
+/// By how much a row is smaller than every level of this library.
+fn smaller_by(rows: Vec<Row>, i: u64) -> str {
+    let least = std.u64.MAX
+    for r in rows { if r.set == rows[i].set && r.who == "ours" && r.level != OPEN { least = std.num.min(least, r.size) } }
+    "${decimals((1.0 - rows[i].size.to_f64() / least.to_f64()) * 100.0, 2)} % smaller than any level"
+}
+
+/// docs/benchmarks.md: every figure.
+priv fn details(cores: Vec<Bench>, together: Bench, where_and_when: str) -> str {
+    let text = "# Benchmarks\n\n${verdict(cores, together, "#where-it-does-not-win")}\n\n$where_and_when [How it is measured](measuring.md) has its own page, and "
+    text.push("`mise run readme-tables` writes this one.\n\n${picture("", "levels", charted_score(cores[0]))}")
+    text.push(tables(cores, together))
+    let benches = cores.clone()
+    benches.push(together.clone())
+    text.push(not_won(benches))
+    for b in benches { text.push(details_of(b)) }
+    text
+}
+
+/// Every figure of one kind of core, or of all the threads.
+fn details_of(b: Bench) -> str {
+    let text = ""
+    for set in b.sets {
+        text.push("\n## The $set files, on ${b.title}\n\n${size_of(b.rows, set)} bytes. \"Against\" is the fastest level of this library that leaves no more bytes, ")
+        text.push("and \"Times\", how many times longer the other one takes.\n\n")
+        text.push("| Library | Level | Bytes | Of the input | MB/s | Memory | Against | Times |\n| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |\n")
+        for rival in b.rivals {
+            for level in rival.levels.split(" ") { if level != OPEN { text.push(line_of(b, set, rival, level)) } }
+        }
+        text.push("\nTo decompress what `gzip` leaves by default:\n\n| Library | MB/s | Memory | Times |\n| --- | ---: | ---: | ---: |\n")
+        for rival in b.rivals {
+            let .Some(i) = row_of(b.rows, set, rival.who, OPEN) else { continue }
+            text.push("| ${rival.name} | ${decimals_of_speed(speed_of(b.rows, i))} | ${memory_of(b.rows[i].kib)} | ${times_cell(b.rows, i)} |\n")
+        }
+    }
+    text
+}
+
+/// What there is of one level.
+priv fn line_of(b: Bench, set: str, rival: Rival, level: str) -> str {
+    let start = "| ${rival.name} | ${level_name(level)} |"
+    let .Some(i) = row_of(b.rows, set, rival.who, level) else { return "$start $NOT_MEASURED |${" |".repeat(5)}\n" }
+    let r = b.rows[i]
+    let own: Option<u64> = if r.who == "ours" { .None } else { fastest_of(b.rows, set, "ours", r.size) }
+    let against = if own is .Some(k) { level_name(b.rows[k].level) } else { "" }
+    "$start ${r.size} | ${percent_of(b.rows, i)} | ${decimals_of_speed(speed_of(b.rows, i))} | ${memory_of(r.kib)} | $against | ${times_cell(b.rows, i)} |\n"
+}
+
+priv fn times_cell(rows: Vec<Row>, i: u64) -> str {
+    if rows[i].who == "ours" { "" } else if times_of(rows, i) is .Some(x) { times_text(x) } else { smaller_by(rows, i) }
+}
+
+priv fn level_name(level: str) -> str { if level == NO_COPIES { "without copies" } else { level.clone() } }
+
+priv fn percent_of(rows: Vec<Row>, i: u64) -> str { "${decimals(part_of(rows, i), 2)} %" }
+
+priv fn memory_of(kib: u64) -> str { "${decimals(kib.to_f64() / 1024.0, 1)} MB" }
+
+fn times_text(x: f64) -> str { "${decimals_of_times(x)}×" }
+
+/// Two decimals under 10, one under 100, and none over that.
+priv fn decimals_of_times(x: f64) -> str { decimals(x, if x < 10.0 { 2 } else if x < 100.0 { 1 } else { 0 }) }
+fn decimals_of_speed(x: f64) -> str { decimals(x, if x < 1.0 { 3 } else if x < 100.0 { 1 } else { 0 }) }
+
+fn decimals(x: f64, count: u64) -> str {
+    let times: u64 = 1
+    for _ in 0..count { times *= 10 }
+    let all = std.f64.round(x * times.to_f64()).to_u64()
+    if count == 0 { return "$all" }
+    let rest = "${all % times}"
+    while rest.len() < count { rest = "0$rest" }
+    "${all / times}.$rest"
+}

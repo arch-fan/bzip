@@ -1,0 +1,135 @@
+/// Random inputs, options and calls, drawn from a tape: the same draws, the same sample. They aim at where encoders break, such as copies
+/// from the edge of the window.
+namespace conformance
+
+pub struct Sample {
+    pub input: Vec<u8>
+    pub options: bzip.EncodeOptions
+    pub cuts: Vec<Cut>
+}
+
+/// A push of so many bytes, and maybe a flush after it.
+@derive(Copy)
+pub struct Cut { pub size: u64, pub flush: bool }
+
+@derive(Copy, Eq)
+pub enum SampleSize { Small, Medium, Large }
+
+/// Words, some of them not in English.
+priv const WORDS: [str; 24] = [
+    "time", "the ", " the ", "The ", "content", "description", "government", "international", " of the ", "ing ", "function", "return",
+    "http://www.", ".com/", "charset=\"utf-8\"", "<div class=\"", "</div>", "\n\t", "0", "17", "3.14159", "ñandú", "日本語", ", ",
+]
+
+fn draw_sample(mut t: std.Tape, size: SampleSize) -> Sample {
+    let limit: u64 = match size { .Small => 20_000, .Medium => 200_000, .Large => 1_500_000 }
+    // The slowest ones don't take the largest inputs.
+    let level = t.uint_span(0, if size == .Large { 10 } else { 12 }).to_u8()
+    let input: Vec<u8> = []
+    let len = draw_len(mut t, limit)
+    draw_bytes(mut t, len, mut input)
+    let cuts: Vec<Cut> = []
+    for _ in 0..t.pick(12) { cuts.push(Cut { size: draw_len(mut t, len), flush: t.bool() }) }
+    // The right one, or any other.
+    let size_hint = match t.pick(6) { 0 => input.len(), 1 => t.uint_span(1, 300), 2 => t.uint_span(1, 2 * limit), 3 => std.u64.MAX, _ => 0 }
+    Sample { input, options: .{ level: bzip.Level(level), format: FORMATS[t.pick(3)], copies: t.pick(12) != 0, size_hint }, cuts }
+}
+
+/// `len` bytes of everything that a sample can hold, always the same.
+fn mixed_bytes(len: u64) -> Vec<u8> {
+    let t = std.tape.fresh(len)
+    let out: Vec<u8> = Vec.with_capacity(len)
+    draw_bytes(mut t, len, mut out)
+    out
+}
+
+/// From 0 to `max`, and often tiny.
+priv fn draw_len(mut t: std.Tape, max: u64) -> u64 {
+    let top: u64 = match t.pick(5) { 0 => max, 1 => max, 2 => 2000, 3 => 60, _ => 6 }
+    t.uint_span(0, std.num.min(top, max))
+}
+
+/// Adds segments of different kinds of data to `out` until it holds `len` bytes.
+priv fn draw_bytes(mut t: std.Tape, len: u64, mut out: Vec<u8>) {
+    while out.len() < len {
+        let size = std.num.min(draw_len(mut t, std.num.max(len / 2, 64)) + 1, len - out.len())
+        let rng = std.rand.seeded(t.pick(1 << 32))
+        match t.pick(8) {
+            0 | 1 => push_words(mut out, size, mut rng)
+            2 => push_repeated(mut out, size, t.uint_span(1, 300), mut rng)
+            3 => push_noise(mut out, size, 256, mut rng)
+            4 => push_noise(mut out, size, t.uint_span(2, 20), mut rng)
+            5 => push_table(mut out, size, t.uint_span(2, 9), mut rng)
+            _ => push_copy(mut out, size, draw_distance(mut t, out.len()))
+        }
+    }
+}
+
+/// A distance to copy from, or 0 when there is nothing behind.
+priv fn draw_distance(mut t: std.Tape, behind: u64) -> u64 {
+    // The farthest that a copy can reach is 32768: a few bytes more and less.
+    let distance = match t.pick(3) { 0 => t.uint_span(1, 20), 1 => t.uint_span(32_756, 32_780), _ => t.uint_span(1, std.num.max(behind, 1)) }
+    std.num.min(distance, behind)
+}
+
+priv fn push_copy(mut out: Vec<u8>, size: u64, distance: u64) {
+    if distance == 0 {
+        out.push(0)
+        return
+    }
+    for _ in 0..size { out.push(out[out.len() - distance]) }
+}
+
+priv fn push_words(mut out: Vec<u8>, size: u64, mut rng: std.rand.Rng) {
+    let end = out.len() + size
+    while out.len() < end { out.push_bytes(WORDS[rng.below(WORDS.len())]) }
+    out.truncate(end)
+}
+
+priv fn push_repeated(mut out: Vec<u8>, size: u64, period: u64, mut rng: std.rand.Rng) {
+    let first = std.num.min(size, period)
+    push_noise(mut out, first, 256, mut rng)
+    push_copy(mut out, size - first, period)
+}
+
+/// Bytes with `symbols` values, the first of them more often than the last.
+priv fn push_noise(mut out: Vec<u8>, size: u64, symbols: u64, mut rng: std.rand.Rng) {
+    for _ in 0..size {
+        let x = rng.below(symbols)
+        out.push(if symbols < 256 { (x * rng.below(symbols) / symbols + 60).to_u8() } else { x.to_u8() })
+    }
+}
+
+/// Little-endian numbers that grow, in rows of `width` bytes: the same distance time after time.
+priv fn push_table(mut out: Vec<u8>, size: u64, width: u64, mut rng: std.rand.Rng) {
+    let n = rng.below(1 << 20)
+    for i in 0..size {
+        if i % width == 0 { n += rng.below(300) }
+        out.push((n >> (8 * (i % width % 8))).to_u8())
+    }
+}
+
+/// Changes something of a stream: some bits, some bytes, what is at a place, or where it ends.
+fn damage(mut t: std.Tape, mut stream: Vec<u8>) {
+    for _ in 0..t.uint_span(1, 4) {
+        if stream.is_empty() { return }
+        // The headers of the file and of the first block are where most of the ways to be wrong are.
+        let at = t.pick(std.num.min(stream.len(), if t.bool() { 100 } else { std.u64.MAX }))
+        match t.pick(6) {
+            0 | 1 => stream[at] = stream[at] ^ (1u8 << t.pick(8).to_u8())
+            2 => stream[at] = t.pick(256).to_u8()
+            3 => stream.truncate(at)
+            4 => {
+                let end = std.num.min(at + t.pick(20), stream.len())
+                let rest = stream.view_of()[end..].to_vec()
+                stream.truncate(at)
+                stream.push_bytes(rest)
+            }
+            _ => {
+                let end = std.num.min(at + t.pick(20), stream.len())
+                let some = stream.view_of()[at..end].to_vec()
+                stream.push_bytes(some)
+            }
+        }
+    }
+}

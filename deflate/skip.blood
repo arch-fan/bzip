@@ -1,0 +1,287 @@
+/// The search of the middle levels where the input repeats itself for long: the cheapest way through each part, as in [[Plan]], but a
+/// place after another, and past the inside of the long copies.
+///
+/// What a number has, and that all that a copy has behind it is done at once, are from Blood's standard library: see LICENSE.std.
+/// That one follows Zstandard's: see LICENSE.zstd.
+namespace bzip.deflate
+
+/// How many bytes are compared at first.
+priv const FEW: u64 = 8
+/// How far behind a copy has to go for all of that to be done at once.
+priv const BEHIND: u64 = 8
+
+struct Skip {
+    /// What each thing takes, from bit 32 on, in 256ths of a bit, and below, what it puts in the token.
+    table: [u64; 1024]
+    /// What the lengths take, from the longest one down to nothing.
+    down: [u32; 288]
+    /// What is left takes from each place on, and from those after the end. These and the steps have some places more before the first one,
+    /// [[SPARE]]: eight are done at once.
+    costs: [u32; 8464]
+    /// For each place, the token to take: a byte or a copy.
+    steps: [u32; 8208]
+    /// For each place, the token of the copy to try, without its length.
+    tags: [u32; 8192]
+    /// The same for the copy of the short key.
+    short_tags: [u32; 8192]
+    /// What going past the end saves for each byte.
+    past: u64
+}
+
+priv const SPARE: u64 = 8
+
+/// Where each thing is in the table: the bytes; the symbols of the distances, after 1; and the lengths, with one more before, for a copy one
+/// byte shorter than nothing.
+priv const BYTES: u64 = 0
+priv const FARS: u64 = 256
+priv const LENGTHS: u64 = 296
+
+fn Skip.new() -> Skip {
+    Skip { table: [0; 1024], down: [0; 288], costs: [0; 8464], steps: [0; 8208], tags: [0; 8192], short_tags: [0; 8192], past: 0 }
+}
+
+/// What takes a copy that can't be: more than a whole part does, which is less than 2^57.
+priv const NEVER_HERE: u64 = 1 << 60
+
+/// Sets what each symbol takes, if they come up as much as `lately`.
+@inline(never)
+@overflow(wrap)
+fn Skip.set(mut s: Skip, l: Lately) {
+    s.past = l.each_byte().to_u64()
+    let lately = l.counts
+    let near: u32 = 0
+    let far: u32 = 0
+    for i in 0..286u64 { near += lately[i] }
+    for i in FAR..FAR + 30 { far += lately[i] }
+    let near = log2(near)
+    let far = log2(far)
+    for i in 0..256u64 { s.table[BYTES + i] = fine_price(near, lately[i]) << 32 | i }
+    let longs = [0u64; 32]
+    for i in 0..29u64 { longs[i] = fine_price(near, lately[END + 1 + i]) + EXTRA[END + 1 + i].to_u64() * 256 }
+    for i in 0..SHORTEST + 1 { s.table[LENGTHS - 1 + i] = NEVER_HERE }
+    for length in SHORTEST..LONGEST + 1 {
+        let one = longs[(LENGTH_SYMBOL[length] & 31).to_u64()] << 32 | (COPY.to_u64() + length)
+        s.table[LENGTHS + length] = one
+        s.down[SPARE + LONGEST - length] = (one >> 32).to_u32()
+    }
+    for i in 0..30u64 { s.table[FARS + i + 1] = (fine_price(far, lately[FAR + i]) + EXTRA[FAR + i].to_u64() * 256) << 32 }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fine_price(all: u32, count: u32) -> u64 { std.num.min(std.num.max(all - log2(count), 256), 13 * 256).to_u64() }
+
+/// Leaves in the steps the cheapest one from each of the `size` places of the part, with the copies that are so `near`.
+fn Skip.plan(mut s: Skip, around: [u8], at: u64, size: u64, nears: [u16]) {
+    if nears.len() < PART { return }
+    let i: u64 = 0
+    while i < PART {
+        std.simd.u32x8.store_slice(tag_of(nears_at(nears, i)), mut s.tags, i)
+        i += 8
+    }
+    if at < WINDOW { s.plan_from<Yes, No>(around, at, size, [], 1) } else { s.plan_from<No, No>(around, at, size, [], 1) }
+}
+
+/// The same with those of two searches, and of the long ones, the longest of `depth`: how near the one before each place of the window is,
+/// `links` has.
+fn Skip.plan_all(mut s: Skip, around: [u8], at: u64, size: u64, shorts: [u16], longs: [u16], links: [u16], depth: u64) {
+    if shorts.len() < PART || longs.len() < PART { return }
+    let i: u64 = 0
+    while i < PART {
+        std.simd.u32x8.store_slice(tag_of(nears_at(longs, i)), mut s.tags, i)
+        std.simd.u32x8.store_slice(tag_of(nears_at(shorts, i)), mut s.short_tags, i)
+        i += 8
+    }
+    if at < WINDOW { s.plan_from<Yes, Yes>(around, at, size, links, depth) } else { s.plan_from<No, Yes>(around, at, size, links, depth) }
+}
+
+/// Eight of them, in 32 bits.
+@inline(always)
+priv fn nears_at(nears: [u16], from: u64) -> simd<u32, 8> {
+    let all = [0u32; 8]
+    for i in 0..8u64 { all[i] = nears[from + i].to_u32() }
+    std.simd.u32x8.from_array(all)
+}
+
+/// What is known of a copy, in one number, for the best one to be the greatest: how many bits are the same from the place on, from bit
+/// [[HELD]] on, and how many of those before it. So the length is from bit [[HELD]] + 3 on.
+priv const HELD: u32 = 20
+
+/// It is `IsFirst` where a copy could have its source before the start of the input, and `HasShort` with the copies of two searches: only then
+/// are `links` and `depth` of use.
+@inline(never)
+@overflow(wrap)
+priv fn Skip.plan_from<IsFirst: Flag, HasShort: Flag>(
+    mut s: Skip, around: [u8], at: u64, size: u64, links: [u16], depth: u64,
+) {
+    if around.len() < AROUND || size > PART { return }
+    let (is_first, has_short) = (IsFirst.is_on(), HasShort.is_on())
+    // What comes after is not known: going past the end saves the same for each byte.
+    for i in 0..LONGEST + 1 { s.costs[SPARE + size + i] = ((LONGEST - i) * s.past).to_u32() }
+    let i = size
+    let rest = s.cost_at(size)
+    // The copy that goes on, and its token with its price.
+    let held: u32 = 0
+    let copy: u64 = 0
+    while i > 0 {
+        let place = (i - 1) & (PART - 1)
+        let tag = s.tags[place].to_u64()
+        let source = BEFORE + place - far_of(tag)
+        let bytes = std.bytes.load_u64_le(around, BEFORE + place)
+        let ahead = (std.bytes.load_u64_le(around, source) ^ bytes).trailing_zeros()
+        let behind = (std.bytes.load_u64_le(around, source - 8) ^ std.bytes.load_u64_le(around, BEFORE + place - 8)).leading_zeros()
+        if is_first {
+            // What there is before the source, which can't be before the start.
+            let start = BEFORE - std.num.min(at, WINDOW)
+            if source < start {
+                ahead = 0
+                behind = 0
+            }
+            behind = std.num.min(behind, (source - start) * 8)
+        }
+        let found = (ahead << HELD.to_u64() | behind).to_u32()
+        let own = s.table[FARS + (tag >> 24)] + tag
+        held = if held & ((1 << HELD) - 8) != 0 { held + ((8 << HELD) - 8) } else { 0 }
+        if held < found {
+            held = found
+            copy = own
+        }
+        let length = (held >> (HELD + 3)).to_u64()
+        if length == FEW {
+            let far = far_of(copy)
+            if has_short {
+                far = farther(around, at, place, far, links, depth)
+                let tag = tag_of(std.simd.u32x8.splat((WINDOW - far).to_u32())).lane(0)
+                copy = s.table[FARS + (tag >> 24).to_u64()] + tag.to_u64()
+            }
+            let (whole, back) = reach(around, at, place, far)
+            if back > if has_short { 2 * BEHIND } else { BEHIND } || whole + back > LONGEST {
+                rest = s.cover(place - back, place, place + whole, copy)
+                i = place - back
+                held = 0
+                continue
+            }
+            held = (whole << (HELD.to_u64() + 3) | back << 3).to_u32()
+            length = whole & 511
+        }
+        let one = s.cost_at(place + length) + s.table[LENGTHS + length]
+        let less = s.cost_at(place + length - 1) + s.table[LENGTHS - 1 + length]
+        let best = std.num.min(std.num.min(one, less) + copy, rest + s.table[BYTES + (bytes & 255)])
+        if has_short {
+            let short_tag = s.short_tags[place].to_u64()
+            let far = far_of(short_tag)
+            let same = (std.bytes.load_u64_le(around, BEFORE + place - far) ^ bytes).trailing_zeros() >> 3
+            if is_first && far > at + place { same = 0 }
+            let short_one = s.cost_at(place + same) + s.table[LENGTHS + same]
+            let short_less = s.cost_at(place + same - 1) + s.table[LENGTHS - 1 + same]
+            best = std.num.min(best, std.num.min(short_one, short_less) + s.table[FARS + (short_tag >> 24)] + short_tag)
+        }
+        let step = best & 0xffff_ffff
+        rest = best - step
+        s.costs[SPARE + place] = (rest >> 32).to_u32()
+        s.steps[SPARE + place] = step.to_u32()
+        i -= 1
+    }
+}
+
+/// What is left takes from a place on, as in the table.
+@inline(always)
+@overflow(wrap)
+priv fn Skip.cost_at(s: Skip, place: u64) -> u64 { s.costs[SPARE + place & 16383].to_u64() << 32 }
+
+/// How far the copy of a token is, if it has all the bits of the distance.
+@inline(always)
+@overflow(wrap)
+priv fn far_of(tag: u64) -> u64 { (tag >> 9 & NEAREST.to_u64()) + 1 }
+
+/// How far the longest one of the `depth` copies at `place` from the one that is so far on is.
+@inline(never)
+@overflow(wrap)
+fn farther(around: [u8], at: u64, place: u64, far: u64, links: [u16], depth: u64) -> u64 {
+    if links.len() < WINDOW { return far }
+    let from = BEFORE + place
+    let length = same_bytes(around, from, far, FEW)
+    let best = far
+    let next = far
+    for _ in 1..depth {
+        let other = at + place - links[(at + place - next) & (WINDOW - 1)].to_u64() & 65535
+        if other <= next || other > std.num.min(at + place, WINDOW) || length >= LONGEST { break }
+        next = other
+        if std.bytes.load_u32_le(around, from + length - 3) != std.bytes.load_u32_le(around, from + length - 3 - next) { continue }
+        let other = same_bytes(around, from, next, 0)
+        if other > length {
+            length = other
+            best = next
+        }
+    }
+    best
+}
+
+/// How long the copy at `place` is, which has [[FEW]] bytes at least, and how many bytes before it are the same, up to the start of the
+/// part.
+@inline(always)
+@overflow(wrap)
+priv fn reach(around: [u8], at: u64, place: u64, far: u64) -> (u64, u64) {
+    let from = BEFORE + place
+    let length = FEW + (~same_32(around, from + FEW, far)).trailing_zeros().to_u64()
+    if length == FEW + 32 { length = same_bytes(around, from, far, FEW + 32) }
+    let most = std.num.min(place, at + place - far)
+    let back: u64 = 0
+    while back < most {
+        let other = (~same_32(around, from - back - 32, far)).leading_zeros().to_u64()
+        back += other
+        if other < 32 { break }
+    }
+    (length, std.num.min(back, most))
+}
+
+/// Which of the 32 bytes from `from` on are as those `far` before.
+@inline(always)
+@overflow(wrap)
+priv fn same_32(around: [u8], from: u64, far: u64) -> u32 {
+    (std.simd.u8x32.load(around, from) == std.simd.u8x32.load(around, from - far)).bitmask()
+}
+
+/// All the places from `first` to `last` take the same copy, which ends at `end`. Returns what is left takes from the first one on.
+@inline(always)
+@overflow(wrap)
+priv fn Skip.cover(mut s: Skip, first: u64, last: u64, end: u64, copy: u64) -> u64 {
+    if last >= PART || first > last || last > end || end > last + LONGEST { return 0 }
+    // From where on it is not too long.
+    let whole = if end > first + LONGEST { end - LONGEST } else { first }
+    let rest = std.simd.u32x8.splat(s.costs[SPARE + end] + (copy >> 32).to_u32())
+    // The length goes down by one for each place.
+    let token = std.simd.u32x8.splat(copy.to_u32() + COPY + end.to_u32()) - std.simd.u32x8.from_array([0, 1, 2, 3, 4, 5, 6, 7])
+    // From the last ones to the first ones. What is written before them will be written again.
+    let i = SPARE + last + 1
+    while i > SPARE + whole {
+        i -= 8
+        let price = std.simd.u32x8.load_slice(s.down, LONGEST + i - end & 511)
+        std.simd.u32x8.store_slice(price + rest, mut s.costs, i & 16383)
+        std.simd.u32x8.store_slice(token - std.simd.u32x8.splat((i - SPARE).to_u32()), mut s.steps, i & 16383)
+    }
+    let price = std.simd.u32x8.splat(s.down[SPARE] + (copy >> 32).to_u32())
+    let longest = std.simd.u32x8.splat(copy.to_u32() + COPY + LONGEST.to_u32())
+    i = SPARE + whole
+    while i > SPARE + first {
+        i -= 8
+        std.simd.u32x8.store_slice(std.simd.u32x8.load_slice(s.costs, i + LONGEST & 16383) + price, mut s.costs, i & 16383)
+        std.simd.u32x8.store_slice(longest, mut s.steps, i & 16383)
+    }
+    s.cost_at(first)
+}
+
+/// Appends to `tokens` those of the steps, from the place `done` on. Returns the place after the last one, and `made`.
+@inline(never)
+@overflow(wrap)
+fn Skip.follow(s: Skip, size: u64, done: u64, mut tokens: [u32], from: u64) -> (u64, u64) {
+    let at = done
+    let made = from
+    while at < size {
+        let token = s.steps[SPARE + (at & (PART - 1))]
+        tokens[made] = token & ~PAIR
+        made += 1
+        at += length_of(token)
+    }
+    (at, made)
+}

@@ -1,0 +1,59 @@
+#!/bin/sh
+# Builds capi/test.c with each library that tools/capi builds and with libdeflate itself, and runs its groups of tests, all at once.
+set -eu
+cd "$(dirname "$0")/.."
+root=$PWD out=target/capi libdeflate=target/rivals/libdeflate zlib=target/rivals/zlib
+export XDG_CACHE_HOME="$root/target/blood/cache"
+tools/rivals libdeflate zlib
+
+# For the oldest glibc that the library works with.
+target="-target x86_64-linux-gnu.2.28"
+
+# The libraries of others, once: their warnings are theirs.
+archive() {
+  name=$1
+  shift
+  [ -e "$out/$name.a" ] && return
+  mkdir -p "$out/$name"
+  # shellcheck disable=SC2086
+  (cd "$out/$name" && zig cc $target -O2 -DHAVE_UNISTD_H -c "$@" && zig ar rcs "../$name.a" ./*.o)
+}
+archive zlib "$root/$zlib"/*.c
+archive libdeflate "$root/$libdeflate"/lib/*.c "$root/$libdeflate"/lib/x86/*.c
+
+build() {
+  name=$1
+  shift
+  # shellcheck disable=SC2086
+  zig cc $target -std=gnu11 -O2 -Wall -Wextra -Werror "$@" capi/test.c -isystem "$zlib" "$out/zlib.a" -lpthread -ldl \
+    -o "$out/test-$name"
+}
+build static -I"$out/include" "$out/lib/libblood_bzip.a"
+# With libdeflate's header.
+build shared -I"$libdeflate" "$out/lib/libblood_bzip.so" -Wl,-rpath,"$root/$out/lib"
+build other -DOTHER -I"$libdeflate" "$out/libdeflate.a"
+
+# Text, noise, one byte, nothing, and one thing many times.
+data=$out/data
+mkdir -p "$data"
+cat "$libdeflate"/lib/*.c >"$data/text"
+head -c 200000 "$out/lib/libblood_bzip.so" >"$data/code"
+head -c 100000 /dev/urandom >"$data/noise"
+head -c 300000 /dev/zero >"$data/zeros"
+printf x >"$data/one"
+: >"$data/nothing"
+
+failed="$out/failed"
+rm -f "$failed"
+run() {
+  if "$out/test-$1" "$2" "$3"; then echo "ok: $1 $2 ${3##*/}"; else echo "FAILED: $1 $2 ${3##*/}" | tee -a "$failed"; fi
+}
+for name in static shared other; do
+  run $name limits "" &
+  for file in text code noise zeros one nothing; do run $name whole "$data/$file" & done
+  for group in broken threads leaks; do run $name $group "$data/text" & done
+  run $name broken "$data/noise" &
+done
+run static library "$out/lib/libblood_bzip.so" &
+wait
+[ ! -e "$failed" ]

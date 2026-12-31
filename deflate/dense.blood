@@ -1,0 +1,554 @@
+/// The densest levels: the cheapest way through a large piece of the input, again and again, each time with what the last one says that
+/// things take.
+///
+/// First the copies of each place are found, for all of the piece. Then, from the end back, what is left takes from each place on is
+/// the least of all that can be done there. The cheapest way gives how many times each symbol comes up, that says where the blocks
+/// end, and what each symbol takes in each block, for the next time. Which copies are looked at, and how, is of each level:
+/// [[Several]] and [[Every]].
+namespace bzip.deflate
+
+/// The first one of these levels, and the one that looks at all the copies.
+const DENSE: u8 = 11
+priv const DENSEST: u8 = 12
+
+/// How many bytes are looked at together, at the most: some whole parts, or for the last level some whole strands of [[Every]].
+const PIECE_OF_ALL: u64 = 98304
+priv const PIECE_OF_LAST: u64 = 294_400
+/// What is before the piece, and after it.
+const FRONT: u64 = BEFORE + 256
+priv const BACK: u64 = AFTER + PART
+
+/// The symbol of a distance where there is no copy.
+const NO_FAR: u8 = 31
+
+/// How much worse than the best ones the blocks that go on from a place can be for it to be still open, in 16ths of a bit.
+priv const FAR_WORSE: u64 = 2000 * 16
+/// The most places that are open.
+priv const MOST_OPEN: u64 = 5
+
+/// In what parts of a bit things are measured.
+const EIGHTH: u32 = 8
+
+/// What a level does.
+@derive(Copy)
+priv struct DenseEffort {
+    /// How many times the way is looked for, at the most: it ends before when what is won in one is less than all divided by `enough`. And then,
+    /// how many times by the words that there will be.
+    passes: u64
+    enough: u64
+    exact_passes: u64
+    /// How many times it starts, from the second one on with the best that was found, changed by chance.
+    starts: u64
+    /// How many places with the same first bytes are looked at for each one.
+    depth: u64
+    /// How many bytes are between two places where a block could end, at least.
+    gap: u64
+    /// If the words of the last times are looked for as those that are written, and not only as the shortest ones for what comes up.
+    is_close: bool
+}
+
+/// What each thing takes in a block.
+struct Costs {
+    bytes: [u32; 256]
+    /// By the length, and by its symbol.
+    lengths: [u32; 288]
+    length_symbols: [u8; 32]
+    /// Half of what the distances take, by the symbol and by the symbol minus 16: what can't be is over 127.
+    near_halves: [u8; 16]
+    far_halves: [u8; 16]
+    /// What each distance takes, by the symbol.
+    fars: [u32; 32]
+}
+
+/// A block, from a place to another one, and from a token to another one.
+struct Block {
+    from: u64
+    to: u64
+    first: u64
+    last: u64
+    counts: [u32; 320]
+    prices: Costs
+}
+/// A place where a block could end: how many tokens are before it, and how many bytes.
+@derive(Copy)
+struct End {
+    token: u64
+    at: u64
+}
+
+/// The best way to have a block that ends there: what all of them take up to it, and where the last one starts.
+@derive(Copy)
+priv struct Route {
+    cost: u64
+    before: u64
+}
+
+/// A place where the last block could have started, what comes up from there on, and what all takes so.
+priv struct Open {
+    is_there: bool
+    from: u64
+    cost: u64
+    counts: [u32; 320]
+}
+
+priv fn Open.new() -> Open { Open { is_there: false, from: 0, cost: 0, counts: [0; 320] } }
+
+struct Dense {
+    level: u8
+    /// If what the level does with this input is decided, and what it is.
+    is_ready: bool
+    effort: DenseEffort
+    /// The most bytes that a piece has.
+    piece: u64
+    /// The bytes: a window, those of the piece, and some zeros.
+    room: Vec<u8>
+    /// How many bytes of the input are gone before those of the piece, how many the piece has, and how many of them are written.
+    gone: u64
+    size: u64
+    done: u64
+    /// What finds the way: the last level has another one.
+    several: Several
+    every: Every
+    tokens: Vec<u32>
+    /// The places where a block could end.
+    cuts: Vec<End>
+    blocks: Vec<Block>
+    /// After how many of the gaps each block ends, from the last one to the first one.
+    ends: Vec<u64>
+    /// The best ones that were found, and their tokens.
+    best: Vec<Block>
+    best_tokens: Vec<u32>
+    /// Where the numbers by chance come from.
+    dice: u64
+    pen: Pen
+}
+
+/// What a level does with an input of `size` bytes.
+priv fn dense_effort_of(level: u8, size: u64) -> DenseEffort {
+    match level {
+        11 => if size <= SMALL {
+            DenseEffort { passes: 2, enough: 512, exact_passes: 0, starts: 1, depth: 6, gap: 1024, is_close: false }
+        } else {
+            DenseEffort { passes: 8, enough: 256, exact_passes: 1, starts: 1, depth: 16, gap: 2048, is_close: true }
+        }
+        _ => if size <= SMALL {
+            DenseEffort { passes: 3, enough: 1024, exact_passes: 1, starts: 2, depth: 32, gap: 256, is_close: true }
+        } else {
+            DenseEffort { passes: 8, enough: 256, exact_passes: 1, starts: 1, depth: 64, gap: 1536, is_close: true }
+        }
+    }
+}
+
+fn Dense.new() -> Dense {
+    Dense {
+        level: DENSE, is_ready: false, effort: dense_effort_of(DENSE, 0), piece: 0, room: [], gone: 0, size: 0, done: 0, several: Several.new(),
+        every: Every.new(), tokens: [], cuts: [], blocks: [], ends: [], best: [], best_tokens: [], dice: 0, pen: Pen.new(true),
+    }
+}
+
+priv fn Costs.new() -> Costs {
+    Costs { bytes: [0; 256], lengths: [0; 288], length_symbols: [0; 32], near_halves: [0; 16], far_halves: [0; 16], fars: [0; 32] }
+}
+
+/// Forgets what it had, for another input.
+fn Dense.restart(mut d: Dense, level: u8) {
+    d.level = level
+    d.piece = if level == DENSEST { PIECE_OF_LAST } else { PIECE_OF_ALL }
+    d.gone = 0
+    d.size = 0
+    d.done = 0
+    d.blocks.clear()
+    // For what comes out not to depend on what there was: some of what is looked at is before the start.
+    let front = std.num.min(d.room.len(), FRONT)
+    std.slice.fill(mut d.room[0..front], 0)
+    d.pen.writer = Writer.new()
+    d.is_ready = false
+    d.dice = 0
+}
+
+/// Takes `data`, and writes the blocks that are decided.
+@overflow(wrap)
+fn Dense.push(mut d: Dense, data: [u8], mut out: Vec<u8>) {
+    let from: u64 = 0
+    while from < data.len() {
+        // The last copies of the piece can go on after it.
+        let most = d.piece + LONGEST
+        let n = std.num.min(data.len() - from, most - d.size)
+        let end = FRONT + d.size + n + BACK
+        if d.room.len() < end { d.room.resize_u8(std.num.min(std.num.max(end, 2 * d.room.len()), FRONT + most + BACK), 0) }
+        let _ = std.slice.copy_from(mut d.room[FRONT + d.size..FRONT + d.size + n], data[from..from + n])
+        d.size += n
+        from += n
+        // Not if it could be all that there is: the end would be another block.
+        if d.size == most && from < data.len() { d.go(false, false, mut out) }
+    }
+}
+
+/// Writes all that there is. If it `is_last`, that is the end; if not, what makes it end in a whole byte.
+@overflow(wrap)
+fn Dense.finish(mut d: Dense, is_last: bool, mut out: Vec<u8>) {
+    if d.size == d.piece + LONGEST { d.go(false, false, mut out) }
+    if d.size > d.done { d.go(true, is_last, mut out) } else if is_last { d.pen.block([], [0; 320], [], 0, true, mut out) }
+    if is_last { d.pen.end(mut out) } else { d.pen.raw([], false, mut out) }
+}
+
+/// Finds the way through what there is, and writes its blocks, up to the last one, which can go on, if it has not to be `whole`.
+@overflow(wrap)
+priv fn Dense.go(mut d: Dense, whole: bool, is_last: bool, mut out: Vec<u8>) {
+    let end = if whole { d.size } else { d.piece }
+    std.slice.fill(mut d.room[FRONT + d.size..FRONT + d.size + BACK], 0)
+    if !d.is_ready { d.start(if is_last { end } else { u64.MAX }) }
+    if d.tokens.len() < end {
+        d.tokens = Vec.filled(end, 0)
+        d.best_tokens = Vec.filled(end, 0)
+    }
+    if d.level == DENSEST {
+        d.every.find(d.room, d.gone, end, d.size)
+    } else {
+        d.several.find(d.room, d.gone, end, d.size, whole)
+    }
+    d.begin(end, whole)
+    let best = u64.MAX
+    for start in 0..d.effort.starts {
+        if start > 0 { d.shake() }
+        let last = u64.MAX
+        for i in 0..d.effort.passes {
+            d.go_over(end, whole)
+            // The first prices are only a guess, and what was left from each place on was by them.
+            let guessed = if d.level == DENSE && i == 0 { d.cost_of_way() } else { 0 }
+            let cost = d.split(i == 0)
+            if guessed > 0 { d.several.change_left(cost * 128 / guessed) }
+            if i + 1 == d.effort.passes || cost + cost / d.effort.enough >= last { break }
+            let _ = d.price(false)
+            last = cost
+        }
+        for i in 0..d.effort.exact_passes + 1 {
+            let bits = d.price(true)
+            if bits < best {
+                best = bits
+                std.mem.swap(mut d.tokens, mut d.best_tokens)
+                d.best.clear()
+                for block in d.blocks { d.best.push(block.same()) }
+            }
+            if i == d.effort.exact_passes { break }
+            d.go_over(end, whole)
+            let _ = d.split(true)
+        }
+    }
+    std.mem.swap(mut d.tokens, mut d.best_tokens)
+    std.mem.swap(mut d.blocks, mut d.best)
+    // The last block is not written yet if it is not too long: what comes after can belong to it.
+    let blocks = d.blocks.len()
+    if !whole && d.blocks[blocks - 1].from >= end / 2 { blocks -= 1 }
+    for i in 0..blocks {
+        let (from, to) = (d.blocks[i].from, d.blocks[i].to)
+        let data = d.room.view_of()[FRONT + from..FRONT + to]
+        d.pen.block(d.tokens[d.blocks[i].first..d.blocks[i].last], d.blocks[i].counts, data, to - from, is_last && i + 1 == blocks, mut out)
+    }
+    d.leave(blocks, whole)
+}
+
+/// Decides what is done for an input of `size` bytes.
+priv fn Dense.start(mut d: Dense, size: u64) {
+    d.is_ready = true
+    d.effort = dense_effort_of(d.level, size)
+    if d.level == DENSEST { d.every.restart(size, d.effort.depth) } else { d.several.restart(size, d.effort.depth) }
+}
+
+/// Moves what is after the first `blocks` blocks to the start.
+@overflow(wrap)
+priv fn Dense.leave(mut d: Dense, blocks: u64, whole: bool) {
+    let to = d.blocks[blocks - 1].to
+    let next = std.num.min(blocks, d.blocks.len() - 1)
+    d.blocks[0].counts = d.blocks[next].counts
+    d.blocks.truncate(1)
+    let from = if d.level == DENSEST { d.every.leave(to) } else { d.several.leave(to, whole) }
+    d.room.copy_within(0, from, FRONT + d.size - from)
+    d.gone += from
+    d.size -= from
+    d.done = to - from
+}
+
+/// Another one that is the same.
+priv fn Block.same(b: Block) -> Block {
+    Block { from: b.from, to: b.to, first: b.first, last: b.last, counts: b.counts, prices: Costs.new() }
+}
+
+/// Starts with one block for all the places up to `end`. What the last block had is most times the best thing to start with, but where the input
+/// changes it can lead to a way that is far from the best one and from where none of the next passes gets out. So, if it `is_close`, what
+/// there usually is has the same chance.
+@overflow(wrap)
+priv fn Dense.begin(mut d: Dense, end: u64, whole: bool) {
+    if d.blocks.is_empty() {
+        d.guess(end)
+        return
+    }
+    let counts = d.blocks[0].counts
+    d.start_with(counts, end)
+    if d.level != DENSEST { return }
+    d.go_over(end, whole)
+    let old = d.split(true)
+    d.best.clear()
+    for block in d.blocks { d.best.push(block.same()) }
+    d.guess(end)
+    d.go_over(end, whole)
+    if d.split(true) > old { std.mem.swap(mut d.blocks, mut d.best) }
+    let _ = d.price(false)
+}
+
+/// Starts with what there usually is in an input with these bytes.
+@overflow(wrap)
+priv fn Dense.guess(mut d: Dense, end: u64) {
+    let counts = [0u32; 320]
+    for i in 0..end { counts[d.room[FRONT + i].to_u64()] += 1 }
+    for i in 0..256u64 { counts[i] = (counts[i] * 3 + 9) / 10 }
+    for i in 0..29u64 { counts[END + 1 + i] = (end * 3 / 40 / (3 * i + 3)).to_u32() + 1 }
+    for i in 0..30u64 { counts[FAR + i] = i.to_u32() + 10 }
+    d.start_with(counts, end)
+}
+
+/// Starts with one block for all the places up to `end`, where each symbol would come up so many times.
+priv fn Dense.start_with(mut d: Dense, counts: [u32; 320], end: u64) {
+    d.blocks.clear()
+    d.blocks.push(Block { from: 0, to: end, first: 0, last: 0, counts, prices: Costs.new() })
+    let _ = d.blocks[0].set_prices(counts, false, false, mut d.pen.codes)
+}
+
+/// Starts again with the best blocks that were found, but with a third of the counts of each one changed for those of others.
+@overflow(wrap)
+priv fn Dense.shake(mut d: Dense) {
+    d.blocks.clear()
+    let all = [0u32; 320]
+    for block in d.best {
+        add(mut all, block.counts)
+        d.blocks.push(block.same())
+    }
+    for i in 0..d.blocks.len() {
+        let old = d.blocks[i].counts
+        for k in 0..FAR + 30 {
+            let (from, many) = if k < 286 { (0u64, 286u64) } else { (FAR, 30u64) }
+            d.dice = d.dice * 0x5851_f42d_4c95_7f2d + 0x1405_7b7e_f767_814f
+            if (d.dice >> 32) % 3 == 0 { d.blocks[i].counts[k] = old[from + (d.dice >> 40) % many] }
+        }
+        let _ = d.blocks[i].set_prices(all, false, false, mut d.pen.codes)
+    }
+}
+
+/// How much what all the blocks have weighs in the prices of each one: as much as so many tokens of its own. A small block with only its
+/// own counts would never take what it doesn't have yet, even if it is better.
+priv const OTHERS: u32 = 32
+
+/// Sets what each thing takes by how many times each symbol comes up, there and in `all` the blocks together. If it `is_exact`, by the words
+/// that the block will have, or if not `is_close` by about those. Returns how many bits it takes then, or the most that there can be.
+@inline(never)
+@overflow(wrap)
+priv fn Block.set_prices(mut b: Block, all: [u32; 320], is_exact: bool, is_close: bool, mut c: Codes) -> u64 {
+    let bits = [0u32; 320]
+    price_some(b.counts, all, 0, 286, mut bits)
+    price_some(b.counts, all, FAR, FAR + 30, mut bits)
+    let size = u64.MAX
+    if is_exact {
+        b.counts[END] = 1
+        size = if is_close { c.fit_closely(b.counts) } else { c.fit(b.counts, LONGEST_WORD) }
+        for i in 0..SYMBOLS { if c.lengths[i] != 0 { bits[i] = c.lengths[i].to_u32() * 256 } }
+    }
+    b.prices.set(bits)
+    size
+}
+
+/// How many 256ths of a bit each one of the symbols from `from` to `to` takes.
+@inline(always)
+@overflow(wrap)
+priv fn price_some(counts: [u32; 320], all: [u32; 320], from: u64, to: u64, mut bits: [u32; 320]) {
+    let (own, others) = (1u32, 1u32)
+    for i in from..to {
+        own += counts[i]
+        others += all[i]
+    }
+    // In 256ths, those of the others as if they were [[OTHERS]].
+    let part = (OTHERS << 24) / others
+    let sum = log2(own * 256 + OTHERS * 256)
+    for i in from..to {
+        // Those that don't come up anywhere, as if they did it a third of the times that the least one does.
+        let count = counts[i] * 256 + (all[i].to_u64() * part.to_u64() >> 16).to_u32() + 40
+        bits[i] = std.num.min(std.num.max(sum - log2(count), 256), 15 * 256)
+    }
+}
+
+/// Sets it from how many 256ths of a bit each symbol takes.
+@overflow(wrap)
+priv fn Costs.set(mut c: Costs, bits: [u32; 320]) {
+    for i in 0..256u64 { c.bytes[i] = bits[i] * EIGHTH + 128 >> 8 }
+    for length in SHORTEST..LONGEST + 1 {
+        let symbol = END + 1 + LENGTH_SYMBOL[length].to_u64()
+        c.lengths[length] = (bits[symbol] * EIGHTH + 128 >> 8) + EXTRA[symbol].to_u32() * EIGHTH
+    }
+    for i in 0..29u64 { c.length_symbols[i] = ((bits[END + 1 + i] * EIGHTH + 128 >> 8) + EXTRA[END + 1 + i].to_u32() * EIGHTH).to_u8() }
+    c.near_halves = [128; 16]
+    c.far_halves = [128; 16]
+    for i in 0..30u64 {
+        c.fars[i] = (bits[FAR + i] * EIGHTH + 128 >> 8) + EXTRA[FAR + i].to_u32() * EIGHTH
+        let half = (bits[FAR + i] * EIGHTH / 2 + 128 >> 8) + EXTRA[FAR + i].to_u32() * EIGHTH / 2
+        if i < 16 { c.near_halves[i] = half.to_u8() } else { c.far_halves[i - 16] = half.to_u8() }
+    }
+}
+
+/// Goes over all the piece: finds the way that takes the least by the prices of each block, and makes the tokens of it, from what is not
+/// written yet on.
+priv fn Dense.go_over(mut d: Dense, end: u64, whole: bool) {
+    d.cuts.clear()
+    if d.level == DENSEST {
+        d.every.go_over(d.room, d.blocks, d.done, end, whole, d.effort.gap, mut d.tokens, mut d.cuts)
+    } else {
+        d.several.go_over(d.room, d.blocks, d.done, end, whole, d.effort.gap, mut d.tokens, mut d.cuts)
+    }
+}
+
+/// What the way that was found takes by the prices of the first block, in [[EIGHTH]] of a bit.
+@overflow(wrap)
+priv fn Dense.cost_of_way(d: Dense) -> u64 {
+    let halves = Halves.new()
+    halves.count(d.tokens[0..d.cuts[d.cuts.len() - 1].token])
+    let counts = halves.symbols()
+    let cost: u64 = 0
+    for i in 0..256u64 { cost += counts[i].to_u64() * d.blocks[0].prices.bytes[i].to_u64() }
+    for i in 0..29u64 { cost += counts[END + 1 + i].to_u64() * d.blocks[0].prices.length_symbols[i].to_u64() }
+    for i in 0..30u64 { cost += counts[FAR + i].to_u64() * d.blocks[0].prices.fars[i].to_u64() }
+    cost
+}
+
+/// Counts what comes up now in each block, and decides again where they end if it `is_anew`. If not, they end about where they did. Returns
+/// about how many 16ths of a bit all of them take.
+@overflow(wrap)
+priv fn Dense.split(mut d: Dense, is_anew: bool) -> u64 {
+    if is_anew { d.find_ends() } else { d.keep_ends() }
+    d.blocks.clear()
+    let cost: u64 = 0
+    let halves = Halves.new()
+    let seen = [0u32; 320]
+    let start = End { token: 0, at: d.done }
+    for k in 0..d.ends.len() {
+        let end = d.cuts[d.ends[d.ends.len() - 1 - k] - 1]
+        let counts = count_more(mut halves, mut seen, d.tokens[start.token..end.token])
+        cost += cost_of(counts, 0.0)
+        d.blocks.push(Block { from: start.at, to: end.at, first: start.token, last: end.token, counts, prices: Costs.new() })
+        start = end
+    }
+    for i in 1..d.blocks.len() { d.adjust(i) }
+    let extra: u64 = 0
+    for i in 0..SYMBOLS { extra += seen[i].to_u64() * EXTRA[i].to_u64() }
+    cost + extra * 16
+}
+
+/// How many times each symbol comes up in these tokens. What there was before, in `halves` and in `seen`, goes on with them.
+@overflow(wrap)
+priv fn count_more(mut halves: Halves, mut seen: [u32; 320], tokens: [u32]) -> [u32; 320] {
+    halves.count(tokens)
+    let all = halves.symbols()
+    let counts = all
+    subtract(mut counts, seen)
+    seen = all
+    counts
+}
+
+/// Leaves in `ends` after how many gaps each block ends, from the last one to the first one, for all of them to take the least.
+@overflow(wrap)
+priv fn Dense.find_ends(mut d: Dense) {
+    let gaps = d.cuts.len()
+    let halves = Halves.new()
+    let seen = [0u32; 320]
+    let first: u64 = 0
+    // The best way to have a block that ends at each place, and which are open.
+    let ways: Vec<Route> = Vec.filled(gaps + 1, Route { cost: 0, before: 0 })
+    let open: Vec<Open> = Vec.with_capacity(MOST_OPEN)
+    for _ in 0..MOST_OPEN { open.push(Open.new()) }
+    open[0].is_there = true
+    for i in 0..gaps {
+        let gap = count_more(mut halves, mut seen, d.tokens[first..d.cuts[i].token])
+        first = d.cuts[i].token
+        let best = u64.MAX
+        let from: u64 = 0
+        for k in 0..MOST_OPEN {
+            if !open[k].is_there { continue }
+            add(mut open[k].counts, gap)
+            open[k].cost = ways[open[k].from].cost + cost_of(open[k].counts, 0.0)
+            if open[k].cost < best {
+                best = open[k].cost
+                from = open[k].from
+            }
+        }
+        ways[i + 1] = Route { cost: best, before: from }
+        // The new one goes where there was none, or where the worst one is.
+        let worst: u64 = 0
+        let most: u64 = 0
+        for k in 0..MOST_OPEN {
+            let badness = if open[k].is_there { open[k].cost } else { u64.MAX }
+            if badness >= best + FAR_WORSE { open[k].is_there = false }
+            if badness > most {
+                most = badness
+                worst = k
+            }
+        }
+        open[worst] = Open { is_there: true, from: i + 1, cost: 0, counts: [0; 320] }
+    }
+    d.ends.clear()
+    let end = gaps
+    while end > 0 {
+        d.ends.push(end)
+        end = ways[end].before
+    }
+}
+
+/// Leaves in `ends` the ones that the blocks have now.
+@overflow(wrap)
+priv fn Dense.keep_ends(mut d: Dense) {
+    d.ends.clear()
+    let end = d.cuts.len()
+    let k = d.blocks.len() - 1
+    while end > 0 {
+        d.ends.push(end)
+        while k > 0 && d.blocks[k].from >= d.cuts[end - 1].at { k -= 1 }
+        let from = d.blocks[k].from
+        end -= 1
+        while end > 0 && d.cuts[end - 1].at > from { end -= 1 }
+    }
+}
+
+/// Sets what things take in each block. Returns how many bits all of them take, if it `is_exact`.
+@overflow(wrap)
+priv fn Dense.price(mut d: Dense, is_exact: bool) -> u64 {
+    let all = [0u32; 320]
+    for block in d.blocks { add(mut all, block.counts) }
+    let bits: u64 = 0
+    for i in 0..d.blocks.len() { bits = bits.saturating_add(d.blocks[i].set_prices(all, is_exact, d.effort.is_close, mut d.pen.codes)) }
+    bits
+}
+
+/// How many tokens before and after it the start of a block can move.
+priv const MOVES: u64 = 1024
+
+/// Moves the start of a block to where that one and the one before take the least.
+@overflow(wrap)
+priv fn Dense.adjust(mut d: Dense, block: u64) {
+    let place = d.blocks[block].first
+    let start = std.num.max(d.blocks[block - 1].first + MOVES, place) - MOVES + 1
+    let end = std.num.min(d.blocks[block].last - 1, place + MOVES)
+    if start >= end { return }
+    let best = best_end(d.tokens, d.blocks[block - 1].counts, d.blocks[block].counts, start, end, place)
+    let halves = Halves.new()
+    halves.count(d.tokens[std.num.min(best, place)..std.num.max(best, place)])
+    let moved = halves.symbols()
+    let bytes = halves.bytes().to_u64()
+    if best > place {
+        add(mut d.blocks[block - 1].counts, moved)
+        subtract(mut d.blocks[block].counts, moved)
+        d.blocks[block].from += bytes
+    } else {
+        subtract(mut d.blocks[block - 1].counts, moved)
+        add(mut d.blocks[block].counts, moved)
+        d.blocks[block].from -= bytes
+    }
+    d.blocks[block].first = best
+    d.blocks[block - 1].last = best
+    d.blocks[block - 1].to = d.blocks[block].from
+}

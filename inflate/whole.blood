@@ -1,0 +1,89 @@
+/// Inputs that are whole.
+namespace bzip.inflate
+
+/// Decodes them, and keeps its tables from one to the next one.
+struct Whole {
+    inflater: Inflater
+    /// Where small outputs are made if they go to memory without room after them.
+    small: Vec<u8>
+}
+
+/// An output of up to so many bytes is made apart, where the fast loop has room after it, and copied.
+priv const SMALL: u64 = 16384
+
+/// How much of the output is filled with zeros at a time.
+priv const FILLED: u64 = 262144
+
+/// Where the blocks of the file at `at` start.
+priv fn body_of(input: [u8], at: u64, format: bzip.Format) -> u64 fails { bzip.Error } {
+    let names = bzip.frame.Names {}
+    let .Some(body) = bzip.frame.read_header(input, at, format, mut names)? else { fail bzip.Error.Truncated }
+    body
+}
+
+fn Whole.new() -> Whole { Whole { inflater: Inflater.new(), small: [] } }
+
+/// Decompresses what starts at `at` to the end of `out`. Where it ends.
+fn Whole.append_one(mut d: Whole, input: [u8], at: u64, format: bzip.Format, max_out: u64, mut out: Vec<u8>) -> u64 fails { bzip.Error } {
+    let body = body_of(input, at, format)?
+    let start = out.len()
+    let p = Place { bit: body * 8, pos: 0 }
+    let sum = bzip.frame.new_sum(format)
+    d.inflater.restart()
+    // The last four bytes of a gzip file say how much comes out, if it is only one and tells the truth.
+    let left = input.len() - body
+    let hint = std.num.min(left, 1 << 32) * 4
+    if format == .Gzip && left >= 8 { hint = std.bytes.load_u32_le(input, input.len() - 4).to_u64() }
+    // Nothing takes less than one part in 1,032.
+    hint = std.num.min(std.num.min(hint, max_out), std.num.min(left, 1 << 40) * 1032)
+    out.reserve(hint + ROOM)
+    let room = hint
+    loop {
+        // What is made is filled with zeros first: a bit at a time, for it to be near when it is written.
+        room = std.num.min(std.num.max(room, p.pos), p.pos + FILLED)
+        out.resize_u8(start + room + ROOM, 0)
+        let dst = out.view_of_mut()
+        let need = d.inflater.go(input, mut dst[start..], mut p, mut sum)?
+        if p.pos > max_out { fail bzip.Error.OutputTooLarge }
+        match need {
+            .Nothing => break
+            .Input => fail bzip.Error.Truncated
+            // Not past what the file says before all of that is there: there is no room for more, and it would be asked for all of it again.
+            .Room => room = if p.pos < hint { hint } else { p.pos + p.pos / 2 + 1024 }
+        }
+    }
+    out.truncate(start + p.pos)
+    let end = (p.bit + 7) >> 3
+    if input.len() - end < bzip.frame.trailer_size(format) { fail bzip.Error.Truncated }
+    bzip.frame.check_trailer(input, end, format, sum.value, p.pos)?
+    end + bzip.frame.trailer_size(format)
+}
+
+/// Decompresses the first file of `input` to the start of `output`. Answers how many bytes it takes there and how many are of
+/// the input.
+fn Whole.to_slice(mut d: Whole, input: [u8], format: bzip.Format, mut output: [u8]) -> (u64, u64) fails { bzip.Error } {
+    let body = body_of(input, 0, format)?
+    // One block without compression, and nothing after it, needs no room after it either.
+    let is_raw = body < input.len() && input[body] & 7 == 1
+    if output.len() <= SMALL && !is_raw {
+        let small = std.mem.replace(mut d.small, [])
+        small.clear()
+        let end = d.append_one(input, 0, format, output.len(), mut small)?
+        let size = small.len()
+        copy_all(mut output[0..size], small)
+        d.small = move small
+        return (size, end)
+    }
+    let p = Place { bit: body * 8, pos: 0 }
+    let sum = bzip.frame.new_sum(format)
+    d.inflater.restart()
+    match d.inflater.go(input, mut output, mut p, mut sum)? {
+        .Nothing => {}
+        .Input => fail bzip.Error.Truncated
+        .Room => fail bzip.Error.OutputTooLarge
+    }
+    let end = (p.bit + 7) >> 3
+    if input.len() - end < bzip.frame.trailer_size(format) { fail bzip.Error.Truncated }
+    bzip.frame.check_trailer(input, end, format, sum.value, p.pos)?
+    (p.pos, end + bzip.frame.trailer_size(format))
+}

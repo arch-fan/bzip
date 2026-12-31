@@ -1,0 +1,360 @@
+namespace bzip
+
+/// Opens it by several threads, that share it out in much smaller pieces than those of a large input. They have to get what one thread gets,
+/// and nothing if that one refuses it. Answers whether it is opened.
+priv fn opens_together(stream: [u8], format: Format, max_out: u64, shares: bzip.parallel.Shares) -> bool needs { std.tasks.Tasks } {
+    let d = Decompressor.new()
+    let alone: Vec<u8> = []
+    let is_good = (try d.decompress_into(stream, format, max_out, mut alone)).is_ok()
+    if bzip.parallel.share_out(stream, format, max_out, shares) is .Some(out) {
+        assert is_good && out.view_of() == alone.view_of()
+        return true
+    }
+    assert !is_good
+    false
+}
+
+/// From strips with less than a block to some with many of them, and with few strips and many.
+priv const SHARES: [bzip.parallel.Shares; 5] = [
+    .{ stretch: 200, tile: 1000, strips: 3, has_flushes: true, is_raw: true },
+    .{ stretch: 700, tile: 70_000, strips: 1, has_flushes: false, is_raw: true },
+    .{ stretch: 3000, tile: 333, strips: 20, has_flushes: true, is_raw: true },
+    .{ stretch: 10_000, tile: 20_000, strips: 6, has_flushes: false, is_raw: false },
+    .{ stretch: 1_000_000, tile: 5000, strips: 2, has_flushes: true, is_raw: true },
+]
+
+/// Words, bytes without order, runs, and all of it again.
+priv fn of_all_kinds(seed: u64, size: u64) -> Vec<u8> {
+    let bytes = words(seed, size / 4)
+    bytes.push_bytes(disorder(seed, size / 8))
+    bytes.push_bytes(Vec.filled(size / 8, 3u8))
+    bytes.push_bytes(words(seed + 1, size / 4))
+    let again = bytes.view_of()[0..size / 4].to_vec()
+    bytes.push_bytes(again)
+    bytes
+}
+
+test "several threads open what one opens" {
+    provide { std.tasks.PoolTasks } {
+        for way in all_ways() {
+            for (seed, format) in [(1u64, Format.Gzip), (2, .Zlib), (3, .Deflate)] {
+                let bytes = of_all_kinds(seed + way.level.to_u64() * 3, 20_000 << seed)
+                let stream = compress_with_options(bytes, EncodeOptions { format, ..way })
+                for shares in SHARES {
+                    assert opens_together(stream, format, bytes.len(), shares)
+                    assert !opens_together(stream, format, bytes.len() - 1, shares)
+                }
+            }
+        }
+    }
+}
+
+test "several threads open what has a flush now and then" {
+    provide { std.tasks.PoolTasks } {
+        for (seed, longest) in [(1u64, 200u64), (2, 3000), (3, 40_000)] {
+            for format in [Format.Gzip, .Zlib, .Deflate] {
+                let bytes = of_all_kinds(seed, longest * 20)
+                let state = seed
+                let e = Encoder.new(EncodeOptions { format, level: Level((seed * 3).to_u8()) })
+                let stream: Vec<u8> = []
+                let at: u64 = 0
+                while at < bytes.len() {
+                    state = next(state)
+                    let end = std.num.min(at + (state >> 30) % longest, bytes.len())
+                    e.push(bytes.view_of()[at..end], mut stream)
+                    e.flush(mut stream)
+                    at = end
+                }
+                e.finish(mut stream)
+                for shares in SHARES { assert opens_together(stream, format, bytes.len(), shares) }
+            }
+        }
+    }
+}
+
+test "several threads open many files in one" {
+    provide { std.tasks.PoolTasks } {
+        for seed in 0..12u64 {
+            let state = seed
+            let stream: Vec<u8> = []
+            let size: u64 = 0
+            for i in 0..40u64 {
+                state = next(state)
+                // Often with nothing, or almost.
+                let bytes = of_all_kinds(state, (state >> 40) % ([1u64, 20, 3000, 60_000][(state >> 62)] + 1))
+                stream.push_bytes(compress_with_options(bytes, EncodeOptions { level: Level((i % 10).to_u8()) }))
+                size += bytes.len()
+                // There may be zeros between them, and at the end.
+                if state >> 32 & 3 == 0 { stream.push_bytes(Vec.filled(state >> 34 & 7, 0u8)) }
+            }
+            for shares in SHARES {
+                assert opens_together(stream, .Gzip, size, shares)
+                assert !opens_together(stream, .Gzip, size - 1, shares)
+            }
+        }
+    }
+}
+
+test "several threads pass over what looks like a block and is not" {
+    provide { std.tasks.PoolTasks } {
+        let bytes = of_all_kinds(5, 300_000)
+        let blocks = compress_with_options(bytes, EncodeOptions { format: .Deflate, level: Level(6) })
+        let files = compress_with_options(bytes.view_of()[0..5000], EncodeOptions { level: Level(1) })
+        while files.len() < 60_000 {
+            let twice = files.view_of().to_vec()
+            files.push_bytes(twice)
+        }
+        for inside in [blocks.view_of(), files.view_of()] {
+            for format in [Format.Gzip, .Zlib, .Deflate] {
+                for level in [0u8, 1, 6] {
+                    let stream = compress_with_options(inside, EncodeOptions { format, level: Level(level) })
+                    for shares in SHARES { assert opens_together(stream, format, inside.len(), shares) }
+                }
+            }
+        }
+    }
+}
+
+test "several threads open what is much larger than it says" {
+    provide { std.tasks.PoolTasks } {
+        // Only gzip says something, and only of the last file.
+        let zeros = Vec.filled(1_000_000, 0u8)
+        for format in [Format.Gzip, .Zlib, .Deflate] {
+            let stream = compress_with_options(zeros, EncodeOptions { format })
+            let size = zeros.len()
+            if format == .Gzip {
+                stream.push_bytes(compress(words(1, 10)))
+                size += 100
+            }
+            for shares in SHARES { assert opens_together(stream, format, size, shares) }
+        }
+    }
+}
+
+test "several threads refuse what one refuses" {
+    provide { std.tasks.PoolTasks } {
+        let opened: u64 = 0
+        for seed in 0..60u64 {
+            let format: Format = match seed % 3 { 0 => .Gzip, 1 => .Zlib, _ => .Deflate }
+            let bytes = of_all_kinds(seed, 1500 << seed % 6)
+            let whole = compress_with_options(bytes, EncodeOptions { format, level: Level((seed % 11).to_u8()) })
+            if format == .Gzip { whole.push_bytes(compress(bytes)) }
+            let state = seed
+            for i in 0..40u64 {
+                state = next(state)
+                let stream = whole.view_of().to_vec()
+                let at = (state >> 20) % stream.len()
+                match i % 4 {
+                    0 => stream.truncate(at)
+                    1 => stream.push_bytes(disorder(state, 1 + at % 30))
+                    _ => stream[at] = stream[at] ^ (1u8 << (state >> 60).to_u8() % 8)
+                }
+                if opens_together(stream, format, bytes.len() * 3, SHARES[i % 5]) { opened += 1 }
+            }
+        }
+        // A bit that nobody looks at, in the header, or something after the end of what has only one file.
+        assert opened > 0 && opened < 1000
+    }
+}
+
+test "decompress_parallel does what decompress does" {
+    let bytes = words(7, 6_000_000)
+    bytes.push_bytes(disorder(7, 1_500_000))
+    for (size, format) in [(0u64, Format.Gzip), (10, .Zlib), (100_000, .Deflate), (7_500_000, .Gzip), (7_400_000, .Zlib)] {
+        let some = bytes.view_of()[bytes.len() - size..]
+        let stream = compress_with_options(some, EncodeOptions { format, level: Level(1) })
+        provide { std.tasks.PoolTasks } {
+            assert decompress_parallel(stream, format, size)?.view_of() == some
+            if size > 0 { assert (try decompress_parallel(stream, format, size - 1)).err() == .Some(Error.OutputTooLarge) }
+            for n in [0u64, 1, 3, stream.len() / 2, stream.len() - 1] {
+                assert (try decompress_parallel(stream.view_of()[0..n], format, size)).err() == .Some(Error.Truncated)
+            }
+            stream[stream.len() / 2] = stream[stream.len() / 2] ^ 1
+            assert (try decompress_parallel(stream, format, size * 2)).is_err() == (format != .Deflate)
+        }
+    }
+}
+
+/// Bits one after another, from the lowest one on.
+struct Bits { bytes: Vec<u8>, word: u64, count: u64 }
+
+fn Bits.put(mut b: Bits, value: u64, count: u64) {
+    b.word |= value << b.count
+    b.count += count
+    while b.count >= 8 {
+        b.bytes.push((b.word & 255).to_u8())
+        b.word >>= 8
+        b.count -= 8
+    }
+}
+
+/// A code, whose highest bit goes first.
+fn Bits.put_code(mut b: Bits, code: u64, count: u64) { b.put(code.reverse_bits() >> (64 - count), count) }
+
+/// A block without compression.
+fn Bits.put_raw(mut b: Bits, bytes: [u8]) {
+    b.put(0, 3)
+    if b.count > 0 { b.put(0, 8 - b.count) }
+    b.put(bytes.len(), 16)
+    b.put(bytes.len() ^ 0xffff, 16)
+    b.bytes.push_bytes(bytes)
+}
+
+test "several threads copy from blocks without compression" {
+    provide { std.tasks.PoolTasks } {
+        for seed in 0..24u64 {
+            let noise = disorder(seed, 65_000)
+            let state = seed
+            let b = Bits { bytes: [], word: 0, count: 0 }
+            // As far as the farthest copy.
+            b.put_raw(noise.view_of()[0..32_768])
+            while b.bytes.len() < 300_000 {
+                state = next(state)
+                // Some that are copied to the strip, and some that are not.
+                let most = [300u64, 4100, 9000, 65_000][state >> 62]
+                for i in 0..state >> 60 & 3 { b.put_raw(noise.view_of()[0..(state >> (i * 13 + 7)) % most]) }
+                b.put(2, 3)
+                for i in 0..state >> 50 & 31 {
+                    b.put(0b10100011, 8)
+                    b.put(0b10111, 5)
+                    b.put((state >> i) & 8191, 13)
+                }
+                b.put(0, 7)
+            }
+            b.put(3, 10)
+            b.put(0, 7)
+            for shares in SHARES { assert opens_together(b.bytes, .Deflate, std.u64.MAX, shares) }
+        }
+    }
+}
+
+/// How far the copies of the next test are from what they copy: a strip of 4 MiB has it 140 times, and 44 bytes more.
+priv const FAR: u64 = 29_959
+
+test "several threads fill a strip in the middle of a block without compression" {
+    provide { std.tasks.PoolTasks } {
+        for copies in [115u64, 100] {
+            let noise = disorder(copies, 60_000)
+            let b = Bits { bytes: [], word: 0, count: 0 }
+            let stretch: u64 = if copies == 115 { 120_000 } else { 800_000 }
+            let shares: bzip.parallel.Shares = .{ stretch, tile: 500_000, strips: 4, has_flushes: false, is_raw: false }
+            // The first strip takes this. The next one knows nothing of what comes before, and its marks never end.
+            while b.bytes.len() < stretch { b.put_raw(noise) }
+            while b.bytes.len() < stretch * 7 / 2 {
+                b.put_raw(noise.view_of()[0..FAR - copies * 258])
+                // The fixed codes, and in them 258 bytes from there.
+                b.put(2, 3)
+                for _ in 0..copies {
+                    b.put(0b10100011, 8)
+                    b.put(0b10111, 5)
+                    b.put(FAR - 24_577, 13)
+                }
+                b.put(0, 7)
+            }
+            b.put(3, 10)
+            b.put(0, 7)
+            assert opens_together(b.bytes, .Deflate, std.u64.MAX, shares)
+        }
+    }
+}
+
+/// A strip has room for 4 MiB, and what a step writes can go a bit over them.
+test "several threads end a block where a strip is full" {
+    provide { std.tasks.PoolTasks } {
+        let noise = disorder(7, 65_000)
+        for is_known in [true, false] {
+            for over in [0u64, 1, 100, 400, 700] {
+                let b = Bits { bytes: [], word: 0, count: 0 }
+                let shares: bzip.parallel.Shares = .{ stretch: 6_000_000, tile: 500_000, strips: 4, has_flushes: false, is_raw: true }
+                if !is_known { while b.bytes.len() < shares.stretch { b.put_raw(noise) } }
+                // Up to 1000 bytes before the end of a strip, if it starts here.
+                let left: u64 = (4 << 20) - 1000
+                while left > 0 {
+                    let n = std.num.min(left, 65_000)
+                    b.put_raw(noise.view_of()[0..n])
+                    left -= n
+                }
+                // The fixed codes, and in them as many bytes, and some more.
+                b.put(2, 3)
+                for _ in 0..1000 + over { b.put(0b00001100, 8) }
+                b.put(0, 7)
+                b.put_raw(noise.view_of()[0..60_000])
+                b.put(2, 3)
+                for _ in 0..20u64 {
+                    b.put(0b10100011, 8)
+                    b.put(0b10111, 5)
+                    b.put(1000, 13)
+                }
+                b.put(0, 7)
+                b.put_raw(noise)
+                b.put(3, 10)
+                b.put(0, 7)
+                assert opens_together(b.bytes, .Deflate, std.u64.MAX, shares)
+            }
+        }
+    }
+}
+
+/// Without a checksum after it, nobody else would see it.
+test "several threads refuse a block without compression whose size is not there twice" {
+    provide { std.tasks.PoolTasks } {
+        let b = Bits { bytes: [], word: 0, count: 0 }
+        let starts: Vec<u64> = []
+        for seed in 0..40u64 {
+            starts.push(b.bytes.len())
+            b.put_raw(disorder(seed, 5000))
+        }
+        b.put(3, 10)
+        b.put(0, 7)
+        for shares in SHARES { assert opens_together(b.bytes, .Deflate, std.u64.MAX, shares) }
+        for start in starts {
+            // The second time that its size is there.
+            let stream = b.bytes.clone()
+            stream[start + 3] = stream[start + 3] ^ 1
+            for shares in SHARES { assert !opens_together(stream, .Deflate, std.u64.MAX, shares) }
+        }
+    }
+}
+
+/// The last block of each one has nothing, and with so many of them some strip has only that.
+test "several threads open files that end after a flush" {
+    provide { std.tasks.PoolTasks } {
+        let stream: Vec<u8> = []
+        for seed in 0..300u64 {
+            let e = Encoder.new(EncodeOptions { level: Level(1) })
+            e.push(words(seed, 400), mut stream)
+            e.flush(mut stream)
+            e.finish(mut stream)
+        }
+        for shares in SHARES { assert opens_together(stream, .Gzip, std.u64.MAX, shares) }
+    }
+}
+
+test "what a strip has after its last mark does not depend on what it had before" {
+    let text = disorder(1, 20_000)
+    for i in 0..text.len() { text[i] = text[i] & 63 }
+    let known = text.view_of()[..5000].to_vec()
+    let e = Encoder.new(EncodeOptions { level: Level(1) })
+    let stream: Vec<u8> = []
+    e.push(known, mut stream)
+    e.flush(mut stream)
+    let from = stream.len() * 8
+    e.push(text.view_of()[5000..], mut stream)
+    e.flush(mut stream)
+    e.push(known, mut stream)
+    e.finish(mut stream)
+    // The file ends in a copy of what comes before the strip, and the next one starts there.
+    let next = disorder(2, 1000)
+    stream.push_bytes(compress(next))
+
+    let strip = bzip.inflate.Strip.new()
+    std.slice.fill(mut strip.bytes, 200)
+    assert strip.find_start(stream, .Gzip, from, stream.len() * 8) is .At(_)
+    assert strip.go(stream, true, .Gzip, std.u64.MAX, std.sync.Atomic.new(0u64), 0)? is .AtEnd
+    let (before, after) = (bzip.inflate.new_places(), bzip.inflate.new_places())
+    let _ = std.slice.copy_from(mut before[before.len() - known.len()..], known)
+    strip.places_after(before, mut after) { _, at, mut raw => { let _ = std.slice.copy_from(mut raw, stream.view_of()[at..at + raw.len()]) } }
+    text.push_bytes(known)
+    text.push_bytes(next)
+    assert after.view_of()[after.len() - text.len()..] == text
+}

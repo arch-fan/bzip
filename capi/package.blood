@@ -1,0 +1,12 @@
+/// `bzip` as a library for C, with the functions of `libdeflate.h`. A package apart because it needs FFI, and whoever uses `bzip`
+/// from Blood should not have to allow it. `mise run capi` builds it.
+///
+/// The hyphen says that it is not to be fetched, as the names of the packages that are have none: it depends on `..`,
+/// which Blood refuses in a package from outside. Without it, Blood Bank lists it as one that does not install.
+Package {
+    name: "bzip-c"
+    caps: []
+    deps: [Dep { name: "bzip", source: .Path { path: ".." } }]
+    ffi: Ffi { symbols: ["libdeflate_*", "blood_bzip_*"] }
+    batches: [Batch { name: "capi", include: ["capi/*.blood"] }]
+}

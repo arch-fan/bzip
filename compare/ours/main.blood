@@ -1,0 +1,28 @@
+/// The program of this library.
+namespace compare.ours
+
+pub fn main() -> u8 { provide { std.sys.Host } { compare.run_alone<Ours>(std.os.args()) } }
+
+priv struct Ours {
+    options: bzip.EncodeOptions
+    packer: bzip.Compressor
+    opener: bzip.Decompressor
+}
+
+impl compare.Library for Ours {
+    fn new(level: str) -> Ours fails { compare.Failed } {
+        Ours { options: compare.options_of(level)?, packer: bzip.Compressor.new(), opener: bzip.Decompressor.new() }
+    }
+
+    @inline(never)
+    fn pack(mut l: Ours, input: [u8], mut out: Vec<u8>) -> u64 fails { compare.Failed } {
+        let .Some(size) = l.packer.compress_to_slice(input, l.options, mut out) else { fail compare.Failed { why: "it does not fit" } }
+        size
+    }
+
+    @inline(never)
+    fn open(mut l: Ours, input: [u8], mut out: Vec<u8>) -> u64 fails { compare.Failed } {
+        let (size, _) = l.opener.decompress_to_slice(input, .Gzip, mut out) catch { e => fail compare.Failed { why: "$e" } }
+        size
+    }
+}

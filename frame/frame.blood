@@ -1,0 +1,134 @@
+/// What goes around a deflate stream in gzip (RFC 1952) and in zlib (RFC 1950).
+namespace bzip.frame
+
+/// The bits of the flags of a gzip header.
+priv const HEADER_CRC: u8 = 2
+priv const EXTRA: u8 = 4
+priv const NAME: u8 = 8
+priv const COMMENT: u8 = 16
+priv const RESERVED: u8 = 224
+
+/// How far the name and the comment of a header have been looked at from its start, and how many of them had ended, for the next time
+/// that there is more of it.
+@derive(Copy)
+struct Names {
+    seen: u64 = 0
+    ended: u64 = 0
+}
+
+/// Where the deflate stream starts, if the header is at `at`, or none if it is not whole yet.
+fn read_header(input: [u8], at: u64, format: bzip.Format, mut names: Names) -> Option<u64> fails { bzip.Error } {
+    match format {
+        .Deflate => .Some(at)
+        .Zlib => {
+            if input.len() - at < 2 { return .None }
+            let (first, second) = (input[at], input[at + 1])
+            // Deflate, a window of 32 KiB at most and no dictionary.
+            if first & 15 != 8 || first >> 4 > 7 || second & 32 != 0 { fail bzip.Error.BadHeader }
+            if (first.to_u32() * 256 + second.to_u32()) % 31 != 0 { fail bzip.Error.BadHeader }
+            .Some(at + 2)
+        }
+        .Gzip => read_gzip_header(input, at, mut names)?
+    }
+}
+
+priv fn read_gzip_header(input: [u8], at: u64, mut names: Names) -> Option<u64> fails { bzip.Error } {
+    let left = input.len() - at
+    // Two bytes that are always the same, and deflate. What is wrong is said as soon as it is seen.
+    if left > 0 && input[at] != 0x1f || left > 1 && input[at + 1] != 0x8b || left > 2 && input[at + 2] != 8 { fail bzip.Error.BadHeader }
+    if left < 10 { return .None }
+    let flags = input[at + 3]
+    if flags & RESERVED != 0 { fail bzip.Error.BadHeader }
+    let end = at + 10
+    if flags & EXTRA != 0 {
+        if input.len() - end < 2 { return .None }
+        let size = std.bytes.load_u16_le(input, end).to_u64()
+        end += 2
+        if input.len() - end < size { return .None }
+        end += size
+    }
+    let all: u64 = (flags & (NAME | COMMENT)).popcount().to_u64()
+    end = std.num.max(end, at + names.seen)
+    while names.ended < all {
+        if end == input.len() { return .None }
+        if input[end] == 0 { names.ended += 1 }
+        end += 1
+        names.seen = end - at
+    }
+    if flags & HEADER_CRC != 0 {
+        if input.len() - end < 2 { return .None }
+        if std.bytes.load_u16_le(input, end) != std.hash.crc32(input[at..end]).to_u16() { fail bzip.Error.BadHeader }
+        end += 2
+    }
+    .Some(end)
+}
+
+/// How many bytes come after a deflate stream.
+fn trailer_size(format: bzip.Format) -> u64 {
+    match format { .Deflate => 0, .Zlib => 4, .Gzip => 8 }
+}
+
+/// How many bytes [[write_header]] and [[write_trailer]] write.
+fn size_around(format: bzip.Format) -> u64 {
+    trailer_size(format) + match format { .Deflate => 0, .Zlib => 2, .Gzip => 10 }
+}
+
+/// The checksum of each format.
+fn new_sum(format: bzip.Format) -> bzip.inflate.Sum {
+    bzip.inflate.Sum.new(match format { .Deflate => .None, .Zlib => .Adler32, .Gzip => .Crc32 })
+}
+
+/// Whether the trailer at `at`, which is whole, is that of `size` bytes with that checksum.
+fn check_trailer(input: [u8], at: u64, format: bzip.Format, sum: u32, size: u64) fails { bzip.Error } {
+    let right = match format {
+        .Deflate => true
+        .Zlib => std.bytes.load_u32_be(input, at) == sum
+        .Gzip => std.bytes.load_u32_le(input, at) == sum && std.bytes.load_u32_le(input, at + 4) == size.to_u32()
+    }
+    if !right { fail bzip.Error.ChecksumMismatch }
+}
+
+/// Writes the header.
+fn write_header(options: bzip.EncodeOptions, mut out: Vec<u8>) {
+    let start = out.len()
+    out.resize_u8(start + size_around(options.format) - trailer_size(options.format), 0)
+    put_header(options, mut out[start..])
+}
+
+/// The same to the start of `out`.
+fn put_header(options: bzip.EncodeOptions, mut out: [u8]) {
+    let is_fastest = options.level < 2 || !options.copies
+    match options.format {
+        .Deflate => {}
+        .Zlib => {
+            out[0] = 0x78
+            // How hard it was compressed, and what makes both bytes a multiple of 31.
+            out[1] = if is_fastest { 0x01 } else if options.level < 6 { 0x5e } else if options.level == 6 { 0x9c } else { 0xda }
+        }
+        // No name, no date, and nothing about the system.
+        .Gzip => {
+            std.bytes.store_u64_le_slice(mut out, 0, 0x08_8b1f)
+            out[8] = if options.level == 0 { 0 } else if is_fastest { 4 } else if options.level >= 9 { 2 } else { 0 }
+            out[9] = 255
+        }
+    }
+}
+
+/// Writes the trailer of `size` bytes with that checksum.
+fn write_trailer(format: bzip.Format, sum: u32, size: u64, mut out: Vec<u8>) {
+    let start = out.len()
+    out.resize_u8(start + trailer_size(format), 0)
+    put_trailer(format, sum, size, mut out[start..])
+}
+
+/// The same to the start of `out`.
+fn put_trailer(format: bzip.Format, sum: u32, size: u64, mut out: [u8]) {
+    match format {
+        .Deflate => {}
+        .Zlib => std.bytes.store_u32_be_slice(mut out, 0, sum)
+        .Gzip => {
+            std.bytes.store_u32_le_slice(mut out, 0, sum)
+            std.bytes.store_u32_le_slice(mut out, 4, size.to_u32())
+        }
+    }
+}

@@ -1,0 +1,126 @@
+# Releases the next version of main, when somebody starts it: `gh workflow run release.yml`, or the button in Actions.
+# A tag is all that Blood needs to install a version, and can't be taken back, so it comes once everything else is done: the
+# tests, and the library for C, built, tested and signed. `gh attestation verify` checks from which commit that comes.
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: "The next version: auto takes it from the commits"
+        type: choice
+        options: [auto, patch, minor, major]
+        default: auto
+
+permissions:
+  contents: read
+
+jobs:
+  version:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      tag: ${{ steps.next.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The version comes from the commits since the last tag.
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
+        with:
+          version: 2026.11.6
+      - id: next
+        env:
+          BUMP: ${{ inputs.bump }}
+        run: |
+          next=$(mise x -- cog bump "--$BUMP" --dry-run)
+          case $next in
+            v*) echo "tag=$next" | tee -a "$GITHUB_OUTPUT" ;;
+            *) echo "::error::$next"; exit 1 ;;
+          esac
+
+  tests:
+    needs: version
+    uses: ./.github/workflows/tests.yml
+
+  capi:
+    needs: version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    env:
+      TAG: ${{ needs.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
+        with:
+          version: 2026.11.6
+      - run: mise x -- tools/capi-package "${TAG#v}"
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: target/capi/libblood_bzip-*-linux-x86_64.tar.gz
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: capi
+          path: target/capi/libblood_bzip-*-linux-x86_64.tar.gz*
+          if-no-files-found: error
+
+  tag:
+    needs: [version, tests, capi]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ needs.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
+        with:
+          version: 2026.11.6
+      - run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          mise x -- cog bump --version "${TAG#v}"
+      # If main has moved since the tests started, this publishes nothing.
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: git -c credential.helper='!gh auth git-credential' push --atomic origin main "$TAG"
+
+  # A job of its own, to run it again if it fails: the tag is there already.
+  release:
+    needs: [version, tag]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ needs.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.version.outputs.tag }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
+        with:
+          version: 2026.11.6
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: capi
+          path: target/capi
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          { mise x -- cog changelog --at "$TAG"; echo; cat tools/capi-notes.md; } >target/notes.md
+          gh release create "$TAG" --verify-tag --title "$TAG" --notes-file target/notes.md \
+            target/capi/libblood_bzip-*

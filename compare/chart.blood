@@ -1,0 +1,329 @@
+/// The charts: this library in colour, and the others in gray, with their names beside them.
+///
+/// Those of the README are 480 wide with letters of 14 or more, because on a phone GitHub shows them at three quarters of that: 10 can still be read.
+/// Their bars start at 0, all in the same scale, and beside each one is how many times faster this library is. That of docs/ has every level, and is
+/// for larger screens.
+namespace compare
+
+struct Theme { name: str, surface: str, card: str, ink: str, muted: str, grid: str, own: str, other: str }
+
+/// The surfaces are those of GitHub.
+const THEMES: [Theme; 2] = [
+    Theme { name: "light", surface: "#ffffff", card: "#f6f8fa", ink: "#1f2328", muted: "#59636e", grid: "#d1d9e0", own: "#0969da", other: "#8c959f" },
+    Theme { name: "dark", surface: "#0d1117", card: "#151b23", ink: "#f0f6fc", muted: "#9198a1", grid: "#3d444d", own: "#4493f8", other: "#6e7681" },
+]
+
+/// The set that the charts have.
+const CHARTED: str = "large"
+
+priv const WIDTH: f64 = 640.0
+priv const LETTER: f64 = 16.0
+/// About how wide a letter is, on average, with the widest of the fonts.
+priv const WIDE: f64 = 9.0
+/// The size that the first chart is about is the one of this program and this level.
+priv const USUAL: (str, str) = ("zlib", "6")
+
+/// The cards of the README: how wide they are, and how much larger they are shown where there is room.
+priv const CARD: f64 = 480.0
+priv const LARGER: f64 = 4.0 / 3.0
+priv const EDGE: f64 = 20.0
+/// Bars: where they start, how far the longest one goes, and how high they are.
+priv const BARS_LEFT: f64 = 142.0
+priv const BARS_WIDE: f64 = 158.0
+priv const BAR: f64 = 20.0
+priv const BAR_STEP: f64 = 36.0
+/// Who takes more times longer than these has no bar: it would not be seen.
+priv const TOO_SLOW: f64 = 30.0
+
+/// The plot of the sizes: what is around it, how high it is, and from what part of the input to what part it goes, in hundredths. What leaves more
+/// is out of it: the levels without copies.
+priv const LEFT: f64 = 56.0
+priv const RIGHT: f64 = 16.0
+priv const HEIGHT: f64 = 400.0
+priv const LEAST_LEFT: f64 = 29.5
+priv const MOST_LEFT: f64 = 46.0
+
+/// Those that the plot can name, in MB/s.
+priv const SPEEDS: [(f64, str); 14] = [
+    (0.1, "0.1"), (0.2, "0.2"), (0.5, "0.5"), (1.0, "1"), (2.0, "2"), (5.0, "5"), (10.0, "10"), (20.0, "20"), (50.0, "50"), (100.0, "100"),
+    (200.0, "200"), (500.0, "500"), (1000.0, "1000"), (2000.0, "2000"),
+]
+/// How bad it is for a name to cover each point of a line, of a mark or of another name.
+priv const ON_LINE: f64 = 1.0
+priv const ON_MARK: f64 = 2.0
+priv const ON_NAME: f64 = 20.0
+/// And to go beside the slowest level or one in the middle, since the lines are apart from each other at the fastest one.
+priv const SLOW_END: f64 = 150.0
+priv const MIDDLE: f64 = 250.0
+
+/// A place of the drawing.
+@derive(Copy)
+priv struct Place { x: f64, y: f64 }
+
+/// A rectangle of the drawing that something takes, and how bad it is to cover it.
+@derive(Copy)
+priv struct Area { left: f64, top: f64, right: f64, bottom: f64, cost: f64 }
+
+/// Where the plot is and which speeds it has, as powers of 10.
+@derive(Copy)
+priv struct Plot { top: f64, slowest: f64, fastest: f64 }
+
+/// How fast each library leaves no more than `gzip` does by default.
+fn gzip_race(b: Bench) -> Vec<Racer> {
+    let .Some(i) = row_of(b.rows, CHARTED, USUAL.0, USUAL.1) else { return [] }
+    pack_race(b, CHARTED, b.rows[i].size)
+}
+
+/// Who is the fastest one to compress at the size that everybody knows.
+fn draw_packers(b: Bench, theme: Theme, machine: str) -> str {
+    let racers = gzip_race(b)
+    let notes: Vec<str> = []
+    let missing = never_there(b, racers)
+    if !missing.is_empty() { notes.push("No level of ${listed(missing)} leaves so little.") }
+    let slow = [r.name.clone() for r in racers if r.times > TOO_SLOW]
+    if !slow.is_empty() { notes.push("${listed(slow)} ${if slow.len() == 1 { "takes" } else { "take" }} over ${whole(TOO_SLOW)} times longer.") }
+    racers.retain(|r| r.times <= TOO_SLOW)
+    notes.push(one_core(machine))
+    draw_card(theme, "Compressing", [Group { how: "MB/s, to leave no more than gzip -6", racers: move racers }], notes)
+}
+
+/// How fast each library decompresses.
+fn draw_openers(b: Bench, theme: Theme, machine: str) -> str {
+    draw_card(theme, "Decompressing", [Group { how: "MB/s, from what gzip leaves by default", racers: open_race(b, CHARTED) }], [one_core(machine)])
+}
+
+/// The same for the programs that work with all the threads.
+fn draw_teams(b: Bench, theme: Theme, machine: str) -> str {
+    let (packers, left) = (team_race(b), Vec.new<str>())
+    for r in packers { left.push("${r.name} ${decimals(r.left, 1)} %") }
+    let groups: Vec<Group> = [
+        Group { how: "MB/s to compress at level $TEAM_LEVEL", after: ["What is left: ${std.text.join(left, ", ")}"], racers: move packers }
+        Group {
+            how: "MB/s to decompress", racers: open_race(b, TOGETHER),
+            after: ["rapidgzip goes against the file,", "pgzip and pigz against the stream"],
+        }
+    ]
+    draw_card(theme, "With all the threads", groups, ["Whole programs, on an $machine"])
+}
+
+priv fn one_core(machine: str) -> str { "One thread, on a fast core of an $machine" }
+
+/// The libraries that were measured and are not in that race: none of their levels leaves so little.
+priv fn never_there(b: Bench, racers: Vec<Racer>) -> Vec<str> {
+    let missing: Vec<str> = []
+    for rival in b.rivals {
+        if fastest_of(b.rows, CHARTED, rival.who, std.u64.MAX) is .None { continue }
+        let name = rival.short()
+        if !racers.any({ r => r.name == name }) { missing.push(name) }
+    }
+    missing
+}
+
+/// Bars that are in the same scale, what they are, and what there is to say of them.
+priv struct Group { how: str, racers: Vec<Racer>, after: Vec<str> = [] }
+
+/// A card with its title, its groups of bars and what there is to say under them.
+priv fn draw_card(theme: Theme, title: str, groups: Vec<Group>, notes: Vec<str>) -> str {
+    let (body, y) = ("", 38.0f64)
+    body.push("<text x=\"${whole(EDGE)}\" y=\"${one(y)}\" font-size=\"24\" font-weight=\"700\" fill=\"${theme.ink}\">$title</text>\n")
+    for group in groups {
+        y += 26.0
+        body.push(written(Place { x: EDGE, y }, theme.muted, "start", group.how))
+        body.push(written(Place { x: CARD - EDGE, y }, theme.muted, "end", "bzip is"))
+        y += 18.0
+        body.push(draw_bars(group.racers, y, theme))
+        y += group.racers.len().to_f64() * BAR_STEP
+        for note in group.after { y += 20.0; body.push(small(note, y, theme)) }
+        y += if group.after.is_empty() { 6.0 } else { 16.0 }
+    }
+    for note in notes { y += 20.0; body.push(small(note, y, theme)) }
+    let height = y + 20.0
+    let around = "x=\"0.5\" y=\"0.5\" width=\"${whole(CARD - 1.0)}\" height=\"${whole(height - 1.0)}\" rx=\"12\""
+    "${start(CARD, height, LARGER)}<rect $around fill=\"${theme.card}\" stroke=\"${theme.grid}\"/>\n$body</svg>\n"
+}
+
+priv fn small(note: str, y: f64, theme: Theme) -> str {
+    "<text x=\"${whole(EDGE)}\" y=\"${one(y)}\" font-size=\"14\" fill=\"${theme.muted}\">$note</text>\n"
+}
+
+/// Every level of every library: how much it leaves, and how fast.
+fn draw_levels(b: Bench, theme: Theme, machine: str) -> str {
+    let plot = plot_of(b, 68.0)
+    let end = plot.top + HEIGHT
+    let text = "${start(WIDTH, end + 80.0, 1.0)}<rect width=\"100%\" height=\"100%\" fill=\"${theme.surface}\"/>\n"
+    text.push("<text x=\"${whole(RIGHT)}\" y=\"28\" font-size=\"20\" font-weight=\"600\" fill=\"${theme.ink}\">Every level of every library</text>\n")
+    text.push(written(Place { x: RIGHT, y: 50.0 }, theme.muted, "start", "How much is left, and how fast: the best is the top right corner"))
+    text.push(draw_plot(b, plot, theme))
+    text.push(written(Place { x: LEFT + (WIDTH - LEFT - RIGHT) / 2.0, y: end + 44.0 }, theme.muted, "middle", "MB/s, on a logarithmic scale"))
+    text.push("${written(Place { x: RIGHT, y: end + 70.0 }, theme.muted, "start", one_core(machine))}</svg>\n")
+    text
+}
+
+/// The start of a drawing, which is shown so many times larger if there is room.
+priv fn start(wide: f64, high: f64, larger: f64) -> str {
+    let size = "width=\"${whole(wide * larger)}\" height=\"${whole(high * larger)}\" viewBox=\"0 0 ${whole(wide)} ${whole(high)}\""
+    let font = "font-family=\"system-ui, -apple-system, 'Segoe UI', sans-serif\" font-size=\"${whole(LETTER)}\""
+    "<svg xmlns=\"http://www.w3.org/2000/svg\" $size $font>\n"
+}
+
+priv fn written(at: Place, colour: str, anchor: str, text: str) -> str {
+    "<text x=\"${one(at.x)}\" y=\"${one(at.y)}\" text-anchor=\"$anchor\" fill=\"$colour\">$text</text>\n"
+}
+
+/// A bar for each one, with its name before it, its speed after it, and at the end of the line how many times faster this library is. The fastest one
+/// is the longest.
+priv fn draw_bars(racers: Vec<Racer>, top: f64, theme: Theme) -> str {
+    let (text, y) = ("", top)
+    for r in racers {
+        let wide = std.f64.max(r.speed / racers[0].speed * BARS_WIDE, 5.0)
+        let (ink, weight) = if r.is_ours { (theme.ink.clone(), " font-weight=\"700\"") } else { (theme.muted.clone(), "") }
+        let colour = if r.is_ours { theme.own } else { theme.other }
+        text.push("<text x=\"${one(BARS_LEFT - 10.0)}\" y=\"${one(y + 15.5)}\" text-anchor=\"end\" fill=\"$ink\"$weight>${r.name}</text>\n")
+        // Only the end that says something is round.
+        let along = one(wide - 4.0)
+        text.push("<path d=\"M${one(BARS_LEFT)} ${one(y)}h${along}a4 4 0 0 1 4 4v${one(BAR - 8.0)}a4 4 0 0 1 -4 4h-${along}z\" fill=\"$colour\"/>\n")
+        text.push("<text x=\"${one(BARS_LEFT + wide + 7.0)}\" y=\"${one(y + 15.5)}\" fill=\"$ink\"$weight>${decimals_of_speed(r.speed)}</text>\n")
+        if !r.is_ours { text.push(beside(r.times, y + 16.5, theme)) }
+        y += BAR_STEP
+    }
+    text
+}
+
+/// What this library is beside another one that takes so many times longer.
+priv fn beside(times: f64, y: f64, theme: Theme) -> str {
+    let (large, small) = match outcome_of(.Some(times)) {
+        .Win => ("${times_in_chart(times)}×", " faster")
+        .Draw => ("", "as fast")
+        .Loss => ("${times_in_chart(1.0 / times)}×", " slower")
+    }
+    let first = "<tspan font-size=\"21\" font-weight=\"700\" fill=\"${theme.ink}\">$large</tspan>"
+    "<text x=\"${one(CARD - EDGE)}\" y=\"${one(y)}\" text-anchor=\"end\" font-size=\"15\" fill=\"${theme.muted}\">$first$small</text>\n"
+}
+
+fn times_in_chart(x: f64) -> str { decimals(x, if x < 9.95 { 1 } else { 0 }) }
+
+/// As wide as what was measured asks for.
+priv fn plot_of(b: Bench, top: f64) -> Plot {
+    let (slowest, fastest) = (3.0f64, 0.0f64)
+    for r in b.rivals {
+        for i in charted(b.rows, r) {
+            slowest = std.f64.min(slowest, std.f64.log10(speed_of(b.rows, i)))
+            fastest = std.f64.max(fastest, std.f64.log10(speed_of(b.rows, i)))
+        }
+    }
+    Plot { top, slowest: slowest - 0.1, fastest: fastest + 0.1 }
+}
+
+/// The rows of a library that fit in the plot, in the order of its levels.
+fn charted(rows: Vec<Row>, rival: Rival) -> Vec<u64> {
+    let found: Vec<u64> = []
+    for level in rival.levels.split(" ") {
+        if level != OPEN && row_of(rows, CHARTED, rival.who, level) is .Some(i) && part_of(rows, i) < MOST_LEFT { found.push(i) }
+    }
+    found
+}
+
+priv fn Plot.x(p: Plot, power: f64) -> f64 { LEFT + (power - p.slowest) / (p.fastest - p.slowest) * (WIDTH - LEFT - RIGHT) }
+priv fn Plot.y(p: Plot, percent: f64) -> f64 { p.top + (percent - LEAST_LEFT) / (MOST_LEFT - LEAST_LEFT) * HEIGHT }
+
+priv fn draw_plot(b: Bench, plot: Plot, theme: Theme) -> str {
+    let text = ""
+    let percent: f64 = 30.0
+    while percent < MOST_LEFT {
+        let y = plot.y(percent)
+        text.push("<line x1=\"${whole(LEFT)}\" x2=\"${whole(WIDTH - RIGHT)}\" y1=\"${one(y)}\" y2=\"${one(y)}\" stroke=\"${theme.grid}\"/>\n")
+        text.push(written(Place { x: LEFT - 8.0, y: y + 5.5 }, theme.muted, "end", "${whole(percent)} %"))
+        percent += 5.0
+    }
+    for (speed, name) in SPEEDS {
+        let power = std.f64.log10(speed)
+        if power > plot.slowest && power < plot.fastest { text.push(written(Place { x: plot.x(power), y: plot.top + HEIGHT + 20.0 }, theme.muted, "middle", name)) }
+    }
+    // The lines first, for no point to be under one, and this library after the others.
+    let (all, taken): (Vec<Vec<Place>>, Vec<Area>) = ([], [])
+    for rival in b.rivals {
+        let places: Vec<Place> = []
+        for i in charted(b.rows, rival) { places.push(Place { x: plot.x(std.f64.log10(speed_of(b.rows, i))), y: plot.y(part_of(b.rows, i)) }) }
+        take_line(places, mut taken)
+        all.push(move places)
+    }
+    let (lines, points) = ("", "")
+    for k in 1..all.len() + 1 {
+        let i = k % all.len()
+        if all[i].is_empty() { continue }
+        let (colour, wide, radius) = if i == 0 { (theme.own.clone(), "3", "5.5") } else { (theme.other.clone(), "1.5", "4") }
+        lines.push("<polyline fill=\"none\" stroke=\"$colour\" stroke-width=\"$wide\" stroke-linejoin=\"round\" points=\"")
+        for p in all[i] {
+            lines.push("${one(p.x)},${one(p.y)} ")
+            points.push("<circle cx=\"${one(p.x)}\" cy=\"${one(p.y)}\" r=\"$radius\" fill=\"$colour\" stroke=\"${theme.surface}\" stroke-width=\"1.5\"/>\n")
+        }
+        lines.push("\"/>\n")
+    }
+    text.push("$lines$points")
+    for i in 0..all.len() {
+        if all[i].is_empty() { continue }
+        let name = b.rivals[i].short()
+        let at = place_name(name, all[i], i == 0, plot, mut taken)
+        let (ink, weight) = if i == 0 { (theme.ink.clone(), " font-weight=\"600\"") } else { (theme.muted.clone(), "") }
+        // With the surface around the letters, for the lines that go under them.
+        let around = "stroke=\"${theme.surface}\" stroke-width=\"4\" stroke-linejoin=\"round\" paint-order=\"stroke\""
+        text.push("<text x=\"${one(at.x)}\" y=\"${one(at.y)}\" fill=\"$ink\"$weight $around>$name</text>\n")
+    }
+    text
+}
+
+/// Says that there is something where a line and its points go.
+priv fn take_line(places: Vec<Place>, mut taken: Vec<Area>) {
+    for i in 0..places.len() {
+        let p = places[i]
+        taken.push(Area { left: p.x - 6.0, top: p.y - 6.0, right: p.x + 6.0, bottom: p.y + 6.0, cost: ON_MARK })
+        if i == 0 { continue }
+        let from = places[i - 1]
+        let steps = std.f64.ceil(std.f64.max((p.x - from.x).abs(), (p.y - from.y).abs()) / 4.0)
+        for k in 1..steps.to_u64() {
+            let (x, y) = (from.x + (p.x - from.x) * k.to_f64() / steps, from.y + (p.y - from.y) * k.to_f64() / steps)
+            taken.push(Area { left: x - 2.0, top: y - 2.0, right: x + 2.0, bottom: y + 2.0, cost: ON_LINE })
+        }
+    }
+}
+
+/// Where the name of a library goes: beside one of its levels, where it covers the least of what there is. If it is this one, any level is as good.
+priv fn place_name(name: str, places: Vec<Place>, is_ours: bool, plot: Plot, mut taken: Vec<Area>) -> Place {
+    let wide = name.len().to_f64() * WIDE
+    let (best, least) = (Place { x: 0.0, y: 0.0 }, std.f64.INFINITY)
+    let fast_end = if places[0].x > places[places.len() - 1].x { 0 } else { places.len() - 1 }
+    for i in 0..places.len() {
+        let p = places[i]
+        let far = if is_ours || i == fast_end { 0.0 } else if i == 0 || i == places.len() - 1 { SLOW_END } else { MIDDLE }
+        let (after, before, centre) = (p.x + 10.0, p.x - 10.0 - wide, p.x - wide / 2.0)
+        let beside: [(f64, f64); 8] = [
+            (after, 5.0), (before, 5.0), (centre, 22.0), (centre, -10.0), (after, 16.0), (before, 16.0), (after, -5.0), (before, -5.0),
+        ]
+        for (x, down) in beside {
+            let at = Place { x, y: p.y + down }
+            let own = area_of(at, wide)
+            let is_out = own.left < LEFT || own.right > WIDTH || own.top < plot.top || own.bottom > plot.top + HEIGHT
+            let covered = far + if is_out { 1.0e6 } else { 0.0 }
+            for other in taken { covered += common(own, other) * other.cost }
+            if covered < least {
+                least = covered
+                best = at
+            }
+        }
+    }
+    taken.push(area_of(best, wide))
+    best
+}
+
+/// What a name that starts at `at` takes, and a bit more.
+priv fn area_of(at: Place, wide: f64) -> Area { Area { left: at.x - 3.0, top: at.y - LETTER, right: at.x + wide + 3.0, bottom: at.y + 6.0, cost: ON_NAME } }
+
+/// How much two rectangles have in common.
+priv fn common(a: Area, b: Area) -> f64 {
+    let wide = std.f64.min(a.right, b.right) - std.f64.max(a.left, b.left)
+    let high = std.f64.min(a.bottom, b.bottom) - std.f64.max(a.top, b.top)
+    if wide > 0.0 && high > 0.0 { wide * high } else { 0.0 }
+}
+
+priv fn whole(x: f64) -> str { decimals(x, 0) }
+priv fn one(x: f64) -> str { decimals(x, 1) }

@@ -1,0 +1,604 @@
+/// Where the bytes of each place were last.
+///
+/// It takes no decision, so nothing waits and nothing is guessed wrong.
+namespace bzip.deflate
+
+/// How many places are hashed at a time.
+priv const STRIDE: u64 = 256
+
+/// What the first four bytes of a key are multiplied by.
+priv const TIMES: u32 = 0x1e35_a7bd
+
+/// The windows of four bytes that start at each one of eight places.
+priv const WINDOWS: [u8; 32] = [
+    0, 1, 2, 3, 1, 2, 3, 4, 2, 3, 4, 5, 3, 4, 5, 6, 4, 5, 6, 7, 5, 6, 7, 8, 6, 7, 8, 9, 7, 8, 9, 10,
+]
+
+/// The search of the fast levels. Leaves in `backs`, for each one of the `size` places of the part, how far the last one with the same five
+/// bytes is, minus 1, and in `marks`, a bit for each place, whether there is one near: if not, what `backs` has means nothing. `at` is how
+/// much of the input there is before the part.
+///
+/// Of each hash, `table`, whose size is a power of two, has the last place that had it, plus 16 bits of the rest of the hash from bit 16 on:
+/// with that, one subtraction says both whether the bytes are the same and how far they are.
+@inline(never)
+@overflow(wrap)
+fn find_marked(around: [u8], at: u64, size: u64, mut table: [u32], mut backs: [u32], mut marks: [u8]) {
+    if around.len() < AROUND || table.len() < 2 || backs.len() < PART || marks.len() < PART / 8 { return }
+    let slots = [0u8; 1024]
+    let entries = [0u8; 1024]
+    let lanes = std.simd.u32x8.from_array([0, 1, 2, 3, 4, 5, 6, 7])
+    let from: u64 = 0
+    while from < size && from < PART {
+        hash_five(around, from, std.simd.u32x8.splat((at + from).to_u32()) + lanes, mut slots, mut entries)
+        let i: u64 = 0
+        while i < STRIDE {
+            let old = swap_all(mut table, slots, entries, i)
+            // No place that is in the table is before the start of the input. The place 0 finds itself in an empty one, but so it is too far.
+            let back = std.simd.u32x8.load(entries, i * 4) - old - std.simd.u32x8.splat(1)
+            std.simd.u32x8.store_slice(back, mut backs, (from & (PART - STRIDE)) + i)
+            marks[(from & (PART - STRIDE)) + i >> 3] = (back < std.simd.u32x8.splat(WINDOW.to_u32())).bitmask().to_u8()
+            i += 8
+        }
+        from += STRIDE
+    }
+}
+
+/// The same, but it leaves how near the copies are, or 0 where there is none.
+@inline(never)
+@overflow(wrap)
+fn find_nears(around: [u8], at: u64, size: u64, mut table: [u32], mut nears: [u8], mut marks: [u8]) {
+    if around.len() < AROUND || table.len() < 2 || nears.len() < PART * 2 || marks.len() < PART / 8 { return }
+    let slots = [0u8; 1024]
+    let entries = [0u8; 1024]
+    let lanes = std.simd.u32x8.from_array([0, 1, 2, 3, 4, 5, 6, 7])
+    let window = std.simd.u32x8.splat(WINDOW.to_u32())
+    let none = std.simd.u32x8.splat(0)
+    let from: u64 = 0
+    while from < size && from < PART {
+        hash_five(around, from, std.simd.u32x8.splat((at + from).to_u32()) + lanes, mut slots, mut entries)
+        let i: u64 = 0
+        while i < STRIDE {
+            let first = window + swap_all(mut table, slots, entries, i) - std.simd.u32x8.load(entries, i * 4)
+            let second = window + swap_all(mut table, slots, entries, i + 8) - std.simd.u32x8.load(entries, i * 4 + 32)
+            let (has_first, has_second) = (first < window, second < window)
+            let mark = (from & (PART - STRIDE)) + i >> 3
+            marks[mark] = has_first.bitmask().to_u8()
+            marks[mark + 1] = has_second.bitmask().to_u8()
+            let all = packed(std.simd.u32x8.select(has_first, first, none), std.simd.u32x8.select(has_second, second, none))
+            std.simd.u16x16.store(all, mut nears, ((from & (PART - STRIDE)) + i) * 2)
+            i += 16
+        }
+        from += STRIDE
+    }
+}
+
+/// The places of each eight that [[find_sparse]] looks at: 0, 3, 4 and 6. Whatever the distance of a copy is, there is a place of these in
+/// each eight whose copy is at another one of these. And there is one in each two places, the one that `pair` says.
+@inline(always)
+@overflow(wrap)
+fn sparse_place(pair: u64) -> u64 { pair * 2 + (0x2222_2222_2222_2222 >> (pair & 63) & 1) }
+
+/// Of the 16 bytes from each eight places on, the first four from each one of those places, and the two after them.
+priv const SPARSE_WINDOWS: [u8; 32] = [
+    0, 1, 2, 3, 3, 4, 5, 6, 4, 5, 6, 7, 6, 7, 8, 9, 0, 1, 2, 3, 3, 4, 5, 6, 4, 5, 6, 7, 6, 7, 8, 9,
+]
+priv const SPARSE_TAILS: [u8; 32] = [
+    4, 5, 255, 255, 7, 8, 255, 255, 8, 9, 255, 255, 10, 11, 255, 255, 4, 5, 255, 255, 7, 8, 255, 255, 8, 9, 255, 255, 10, 11, 255, 255,
+]
+
+/// As [[find_marked]], but only for some places, one in each two: what it leaves in `backs` and `marks` is for each pair of places, and which
+/// one of them it is, [[sparse_place]] says.
+@inline(never)
+@overflow(wrap)
+fn find_sparse(around: [u8], at: u64, size: u64, mut table: [u32], mut backs: [u32], mut marks: [u8]) {
+    if around.len() < AROUND || table.len() < 2 || backs.len() < PART || marks.len() < PART / 8 { return }
+    let slots = [0u8; 1024]
+    let entries = [0u8; 1024]
+    let windows = std.simd.u8x32.from_array(SPARSE_WINDOWS)
+    let tails = std.simd.u8x32.from_array(SPARSE_TAILS)
+    let times = std.simd.i16x16.from_array([M1, M2, M1, M2, M1, M2, M1, M2, M1, M2, M1, M2, M1, M2, M1, M2])
+    let tail_times = std.simd.i16x16.splat(M3)
+    let from: u64 = 0
+    while from < size && from < PART {
+        let place = std.simd.u32x8.splat((at + from).to_u32()) + std.simd.u32x8.from_array([0, 3, 4, 6, 8, 11, 12, 14])
+        // Of the last ones, only those that there are.
+        let count = std.num.min((size - from + 15) / 16 * 8, STRIDE)
+        let i: u64 = 0
+        while i < count {
+            let start = inside(from + i * 2)
+            let bytes = both_of(std.simd.u8x16.load(around, start), std.simd.u8x16.load(around, start + 8))
+            let mixed = products(std.simd.u8x32.swizzle(bytes, windows), times) + products(std.simd.u8x32.swizzle(bytes, tails), tail_times)
+            std.simd.u32x8.store(mixed >> std.simd.u32x8.splat(SHIFT), mut slots, i * 4)
+            std.simd.u32x8.store((mixed << std.simd.u32x8.splat(16)) + place, mut entries, i * 4)
+            place = place + std.simd.u32x8.splat(16)
+            i += 8
+        }
+        i = 0
+        while i < count {
+            let old = swap_all(mut table, slots, entries, i)
+            let back = std.simd.u32x8.load(entries, i * 4) - old - std.simd.u32x8.splat(1)
+            let pair = (from >> 1 & (PART / 2 - STRIDE)) + i
+            std.simd.u32x8.store_slice(back, mut backs, pair)
+            marks[pair >> 3] = (back < std.simd.u32x8.splat(WINDOW.to_u32())).bitmask().to_u8()
+            i += 8
+        }
+        from += STRIDE * 2
+    }
+}
+
+/// The distance 1, as it is in `nears`.
+const NEAREST: u32 = 32767
+
+/// Where in what the loops are given the place `at` of the part is. That it is in there is seen without looking at how much there is.
+@inline(always)
+@overflow(wrap)
+priv fn inside(at: u64) -> u64 { BEFORE + (at & (PART - 1)) }
+
+/// The slots of the next [[STRIDE]] places for each key, and what to leave there.
+priv struct Slots {
+    long: [u8; 1024]
+    long_entries: [u8; 1024]
+    short: [u8; 1024]
+    short_entries: [u8; 1024]
+}
+
+/// With a key of `Key` bytes, 3 or 4, and with one of two more. Leaves in `nears` how near the last place with the same bytes of the long key is,
+/// or that of the short one if there is none in the window: the size of the window minus the distance. If there is neither, 0.
+///
+/// The slot of each key for a place is in the same page of `table`: few pages can be written at a time without waiting for them.
+///
+/// If it `is_whole` the long key goes in from each place, and if not, only from the even ones.
+@inline(never)
+@overflow(wrap)
+fn find_both<Key: Count>(around: [u8], at: u64, size: u64, is_whole: bool, mut table: [u32], mut nears: [u16]) {
+    if around.len() < AROUND || table.len() < 2 || nears.len() < PART || size > PART { return }
+    let s = Slots { long: [0; 1024], long_entries: [0; 1024], short: [0; 1024], short_entries: [0; 1024] }
+    let bits = table.len().trailing_zeros()
+    let window = std.simd.u32x8.splat(WINDOW.to_u32())
+    let from: u64 = 0
+    while from < size {
+        s.hash(around, from, at + from, bits, Key.count())
+        let i: u64 = 0
+        while i < STRIDE {
+            let both = [window, window]
+            for half in 0..2u64 {
+                let own = i + half * 8
+                let old = swap_all(mut table, s.short, s.short_entries, own)
+                let long_old = if is_whole {
+                    swap_all(mut table, s.long, s.long_entries, own)
+                } else {
+                    swap_half(mut table, s.long, s.long_entries, own)
+                }
+                // No place that is in the table is before the start of the input.
+                let near = window + old - std.simd.u32x8.load(s.short_entries, own * 4)
+                let long_near = window + long_old - std.simd.u32x8.load(s.long_entries, own * 4)
+                // One of the short key, with the bit over the greatest one, is after all those of the long one.
+                both[half] = std.simd.u32x8.min(long_near, std.simd.u32x8.min(near, window) + window) & std.simd.u32x8.splat(NEAREST)
+            }
+            std.simd.u16x16.store_slice(packed(both[0], both[1]), mut nears, (from & (PART - STRIDE)) + i)
+            i += 16
+        }
+        from += STRIDE
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn Slots.hash(mut s: Slots, around: [u8], from: u64, start: u64, bits: u64, key: u64) {
+    let windows = std.simd.u8x32.from_array(WINDOWS)
+    let next = windows + std.simd.u8x32.splat((key - 2).to_u8())
+    let half = std.simd.u32x8.splat(16)
+    let rest = std.simd.u32x8.splat(32 - bits.to_u32())
+    let one = std.simd.u32x8.splat(1)
+    let place = std.simd.u32x8.splat(start.to_u32()) + std.simd.u32x8.from_array([0, 1, 2, 3, 4, 5, 6, 7])
+    let i: u64 = 0
+    while i < STRIDE {
+        let bytes = twice(std.simd.u8x16.load(around, inside(from + i)))
+        let four = words(std.simd.u8x32.swizzle(bytes, windows))
+        let less = if key == 3 { four << std.simd.u32x8.splat(8) } else { four }
+        let mixed = less * std.simd.u32x8.splat(TIMES)
+        // The 6 bits above, which say the page, are those of the short key.
+        let more = mixed ^ words(std.simd.u8x32.swizzle(bytes, next)) * std.simd.u32x8.splat(0x85eb_ca77) >> std.simd.u32x8.splat(6)
+        std.simd.u32x8.store(mixed >> rest | one, mut s.short, i * 4)
+        // The 16 bits below of what is multiplied and of the product say the same.
+        std.simd.u32x8.store((less << half) + place, mut s.short_entries, i * 4)
+        std.simd.u32x8.store(more >> rest & ~one, mut s.long, i * 4)
+        std.simd.u32x8.store((more << half) + place, mut s.long_entries, i * 4)
+        place = place + std.simd.u32x8.splat(8)
+        i += 8
+    }
+}
+
+/// How near the places are that were where the entries are now, or 0 if they are not in the window or have other bytes.
+@inline(always)
+@overflow(wrap)
+priv fn near_of(old: simd<u32, 8>, entries: simd<u32, 8>) -> simd<u32, 8> {
+    let near = std.simd.u32x8.splat(WINDOW.to_u32()) + old - entries
+    std.simd.u32x8.select(near < std.simd.u32x8.splat(WINDOW.to_u32()), near, std.simd.u32x8.splat(0))
+}
+
+/// The most bits that the slots of the tables for small inputs have.
+priv const FEW_BITS: u64 = 13
+/// The same of the large one of [[find_three]]. With one more it finds a few copies more, but the tables do not fit then in the memory of the
+/// small cores all at once.
+const THREES_BITS: u64 = 16
+
+/// Makes the empty table of [[find_three]] for an input of `size` bytes, from `at` on: a small one, or the large one, which can go on for as
+/// long as it takes. Returns how many bits its slots have.
+@overflow(wrap)
+fn restart_threes(mut table: Vec<u32>, size: u64, at: u64) -> u64 {
+    let bits = bits_for(size, THREES_BITS)
+    let empty = if bits == THREES_BITS { at.to_u32() + NOWHERE_NEAR } else { 0 }
+    if table.len() < 1 << bits { table = Vec.filled(1 << bits, empty) } else { std.slice.fill(mut table[0..1 << bits], empty) }
+    bits
+}
+
+/// What an empty slot has, after the place where it is made: one that is too far from all those of the next 2^23 bytes, whatever they have.
+priv const NOWHERE_NEAR: u32 = 0xffff_0000
+
+/// Forgets the places of [[find_three]] that are too far from `at`, where another 2^23 bytes start.
+@inline(never)
+@overflow(wrap)
+fn forget_threes(mut table: [u32], at: u64) {
+    let now = std.simd.u32x8.splat(at.to_u32())
+    let window = std.simd.u32x8.splat(WINDOW.to_u32() + 1)
+    let mask = std.simd.u32x8.splat(0xff_ffff)
+    let i: u64 = 0
+    while i + 8 <= table.len() {
+        let entry = std.simd.u32x8.load_slice(table, i)
+        let is_near = (now - entry & mask) < window
+        std.simd.u32x8.store_slice(std.simd.u32x8.select(is_near, entry, now + std.simd.u32x8.splat(NOWHERE_NEAR)), mut table, i)
+        i += 8
+    }
+}
+
+/// Takes from the table of [[find_three]] the places whose three bytes were not all there yet, `left` bytes after the start of the part.
+@overflow(wrap)
+fn forget_end(around: [u8], at: u64, size: u64, left: u64, mut table: [u32]) {
+    let (up, first) = if table.len() == 1 << THREES_BITS { (16u32, at) } else { (8u32, at + WINDOW) }
+    for place in left.saturating_sub(2)..(size + STRIDE - 1) & ~(STRIDE - 1) {
+        let mixed = (std.bytes.load_u32_le(around, BEFORE + place) << 8) * TIMES
+        let slot = (mixed >> (32 - table.len().trailing_zeros().to_u32())).to_u64() & (table.len() - 1)
+        let entry = (mixed << up & 0xffff_0000) + (first + place).to_u32()
+        if table[slot] == entry { table[slot] = if up == 8 { 0 } else { (at + place).to_u32() + NOWHERE_NEAR } }
+    }
+}
+
+/// The last place with the same three bytes. Leaves in `nears` how near it is, or 0 if there is none in the window. What the table has is
+/// as in [[find]]: with 16 bits for the slot, only 8 of the hash are missing, and they are in the entry above the 24 of the place. So nobody has
+/// to look at the bytes, if no place stays in the table for as long as those 24 bits last: see [[forget_threes]]. In a small table there are
+/// more bits missing, 16 at most, and only 16 for the place: the input has to end before the second window. All of them are a window further on
+/// than they are, for the 0 of an empty slot to be too far.
+@inline(never)
+@overflow(wrap)
+fn find_three(around: [u8], at: u64, size: u64, mut table: [u32], mut nears: [u16]) {
+    if around.len() < AROUND || nears.len() < PART || size > PART || table.len() < 2 { return }
+    // How many bits above the place the hash is, and what the places start from.
+    let (above, start) = if table.len() == 1 << THREES_BITS { (16u32, at) } else { (8u32, at + WINDOW) }
+    let slots = [0u8; 1024]
+    let entries = [0u8; 1024]
+    let high = std.simd.u32x8.splat(0xffff_0000)
+    let up = std.simd.u32x8.splat(above)
+    let down = std.simd.u32x8.splat(32 - table.len().trailing_zeros().to_u32())
+    let place = std.simd.u32x8.splat(start.to_u32()) + std.simd.u32x8.from_array([0, 1, 2, 3, 4, 5, 6, 7])
+    let from: u64 = 0
+    while from < size {
+        let i: u64 = 0
+        while i < STRIDE {
+            let mixed = mix(around, from + i, 3)
+            std.simd.u32x8.store(mixed >> down, mut slots, i * 4)
+            std.simd.u32x8.store((mixed << up & high) + place, mut entries, i * 4)
+            place = place + std.simd.u32x8.splat(8)
+            i += 8
+        }
+        i = 0
+        while i < STRIDE {
+            let first = near_of(swap_all(mut table, slots, entries, i), std.simd.u32x8.load(entries, i * 4))
+            let second = near_of(swap_all(mut table, slots, entries, i + 8), std.simd.u32x8.load(entries, i * 4 + 32))
+            std.simd.u16x16.store_slice(packed(first, second), mut nears, (from & (PART - STRIDE)) + i)
+            i += 16
+        }
+        from += STRIDE
+    }
+}
+
+/// The 16 bits below of all of them, one after another.
+@inline(always)
+fn packed(first: simd<u32, 8>, second: simd<u32, 8>) -> simd<u16, 16> {
+    let a = std.simd.u32x8.to_array(first)
+    let b = std.simd.u32x8.to_array(second)
+    let all = [0u16; 16]
+    for k in 0..8u64 {
+        all[k] = a[k].to_u16()
+        all[k + 8] = b[k].to_u16()
+    }
+    std.simd.u16x16.from_array(all)
+}
+
+/// The last place with the same `Key` bytes, or with others that end in the same slot: nobody looks at them here. Leaves in `nears` how
+/// near it is, or 0 if there is none in the window: as far as it can be. And in `befores`, if there is room, what place it was, for all the
+/// places of the window. The table has the 16 bits below of each place, and of its slots only the first 2^`bits` are used.
+@inline(never)
+@overflow(wrap)
+fn find_last<Key: Count>(around: [u8], at: u64, size: u64, bits: u64, mut table: [u16], mut nears: [u16], mut befores: [u16]) {
+    if around.len() < AROUND || nears.len() < PART || size > PART || table.len() < 2 { return }
+    let slots = [0u8; 1024]
+    let olds = [0u8; 512]
+    let rest = std.simd.u32x8.splat(32 - bits.to_u32())
+    let from: u64 = 0
+    while from < size {
+        let i: u64 = 0
+        while i < STRIDE {
+            std.simd.u32x8.store((if Key.count() > 8 { mix_long(around, from + i, Key.count()) } else { mix(around, from + i, Key.count()) }) >> rest, mut slots, i * 4)
+            i += 8
+        }
+        // What some processors wait for here is how many times something is written, so what there was goes by fours.
+        i = 0
+        while i < STRIDE {
+            let place = (at + from + i).to_u16()
+            let first = leave_two(mut table, std.bytes.load_u64_le(slots, i * 4), place)
+            let last = leave_two(mut table, std.bytes.load_u64_le(slots, i * 4 + 8), place + 2)
+            std.bytes.store_u64_le_slice(mut olds, i * 2, first | last << 32)
+            i += 4
+        }
+        i = 0
+        while i < STRIDE {
+            let old = std.simd.u16x16.load(olds, i * 2)
+            if befores.len() >= WINDOW { std.simd.u16x16.store_slice(old, mut befores, (at + from & (befores.len() - STRIDE)) + i) }
+            let near = old - std.simd.u16x16.splat((at + from + i - WINDOW).to_u16()) - std.simd.u16x16.from_array(LANES)
+            let is_near = near < std.simd.u16x16.splat(WINDOW.to_u16())
+            std.simd.u16x16.store_slice(std.simd.u16x16.select(is_near, near, std.simd.u16x16.splat(0)), mut nears, (from & (PART - STRIDE)) + i)
+            i += 16
+        }
+        from += STRIDE
+    }
+}
+
+/// Leaves two places, one after another, in their slots, and returns what was there.
+@inline(always)
+@overflow(wrap)
+priv fn leave_two(mut table: [u16], slots: u64, place: u16) -> u64 {
+    let first = slots & (table.len() - 1)
+    let second = slots >> 32 & (table.len() - 1)
+    let old = table[first]
+    table[first] = place
+    let other = table[second]
+    table[second] = place + 1
+    old.to_u64() | other.to_u64() << 16
+}
+
+/// The same for more than eight bytes, a multiple of four.
+@inline(always)
+@overflow(wrap)
+priv fn mix_long(around: [u8], from: u64, key: u64) -> simd<u32, 8> {
+    let mixed = mix_from(around, inside(from), 8)
+    let more: u64 = 8
+    while more < key {
+        let next = mix_from(around, inside(from) + more, std.num.min(key - more, 8))
+        mixed = (mixed ^ mixed >> std.simd.u32x8.splat(15)) * std.simd.u32x8.splat(TIMES) + next
+        more += 8
+    }
+    mixed
+}
+
+/// The `key` bytes from each one of eight places on, well mixed in the bits above.
+@inline(always)
+@overflow(wrap)
+priv fn mix(around: [u8], from: u64, key: u64) -> simd<u32, 8> { mix_from(around, inside(from), key) }
+
+@inline(always)
+@overflow(wrap)
+priv fn mix_from(around: [u8], from: u64, key: u64) -> simd<u32, 8> {
+    let windows = std.simd.u8x32.from_array(WINDOWS)
+    let bytes = twice(std.simd.u8x16.load(around, from))
+    let four = words(std.simd.u8x32.swizzle(bytes, windows))
+    if key == 3 { four = four << std.simd.u32x8.splat(8) }
+    let mixed = four * std.simd.u32x8.splat(TIMES)
+    if key > 4 {
+        mixed = mixed + words(std.simd.u8x32.swizzle(bytes, windows + std.simd.u8x32.splat((key - 4).to_u8()))) * std.simd.u32x8.splat(0x85eb_ca77)
+    }
+    mixed
+}
+
+const LANES: [u16; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+
+/// The last place with the same five bytes, which hides that of `nears` if there is one: what the last place with four has is seldom so
+/// long. Nobody looks at the bytes here either, but it is seldom another thing: the entries are as those of [[find]].
+@inline(never)
+@overflow(wrap)
+fn find_five(around: [u8], at: u64, size: u64, mut table: [u32], mut nears: [u16]) {
+    if table.len() < 2 || nears.len() < PART || size > PART || around.len() < AROUND { return }
+    let slots = [0u8; 1024]
+    let entries = [0u8; 1024]
+    let lanes = std.simd.u32x8.from_array([0, 1, 2, 3, 4, 5, 6, 7])
+    let from: u64 = 0
+    while from < size {
+        hash(around[0..AROUND], from, std.simd.u32x8.splat((at + from).to_u32()) + lanes, table.len().trailing_zeros(), 5, mut slots, mut entries)
+        let i: u64 = 0
+        while i < STRIDE {
+            let first = near_of(swap_all(mut table, slots, entries, i), std.simd.u32x8.load(entries, i * 4))
+            let second = near_of(swap_all(mut table, slots, entries, i + 8), std.simd.u32x8.load(entries, i * 4 + 32))
+            let place = (from & (PART - STRIDE)) + i
+            let near = packed(first, second)
+            let other = std.simd.u16x16.load_slice(nears, place)
+            std.simd.u16x16.store_slice(std.simd.u16x16.select(near == std.simd.u16x16.splat(0), other, near), mut nears, place)
+            i += 16
+        }
+        from += STRIDE
+    }
+}
+
+/// Leaves the entries of eight places in the table, and returns what was there. They are taken two by two from the memory, since what this
+/// waits for is mostly that.
+@inline(always)
+@overflow(wrap)
+priv fn swap_all(mut table: [u32], slots: [u8; 1024], entries: [u8; 1024], i: u64) -> simd<u32, 8> {
+    let (a, b) = swap_two(mut table, std.bytes.load_u64_le(slots, i * 4), std.bytes.load_u64_le(entries, i * 4))
+    let (c, d) = swap_two(mut table, std.bytes.load_u64_le(slots, i * 4 + 8), std.bytes.load_u64_le(entries, i * 4 + 8))
+    let (e, f) = swap_two(mut table, std.bytes.load_u64_le(slots, i * 4 + 16), std.bytes.load_u64_le(entries, i * 4 + 16))
+    let (g, h) = swap_two(mut table, std.bytes.load_u64_le(slots, i * 4 + 24), std.bytes.load_u64_le(entries, i * 4 + 24))
+    std.simd.u32x8.from_array([a, b, c, d, e, f, g, h])
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn swap_two(mut table: [u32], slots: u64, entries: u64) -> (u32, u32) {
+    let first = slots & (table.len() - 1)
+    let second = slots >> 32 & (table.len() - 1)
+    let old = table[first]
+    table[first] = entries.to_u32()
+    let other = table[second]
+    table[second] = (entries >> 32).to_u32()
+    (old, other)
+}
+
+/// The same, but it leaves only the entries of the even places. Writing is what takes long, and copies of so many bytes that start at
+/// an odd place are found one byte after.
+@inline(always)
+@overflow(wrap)
+priv fn swap_half(mut table: [u32], slots: [u8; 1024], entries: [u8; 1024], i: u64) -> simd<u32, 8> {
+    let (a, b) = swap_one(mut table, std.bytes.load_u64_le(slots, i * 4), std.bytes.load_u32_le(entries, i * 4))
+    let (c, d) = swap_one(mut table, std.bytes.load_u64_le(slots, i * 4 + 8), std.bytes.load_u32_le(entries, i * 4 + 8))
+    let (e, f) = swap_one(mut table, std.bytes.load_u64_le(slots, i * 4 + 16), std.bytes.load_u32_le(entries, i * 4 + 16))
+    let (g, h) = swap_one(mut table, std.bytes.load_u64_le(slots, i * 4 + 24), std.bytes.load_u32_le(entries, i * 4 + 24))
+    std.simd.u32x8.from_array([a, b, c, d, e, f, g, h])
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn swap_one(mut table: [u32], slots: u64, entry: u32) -> (u32, u32) {
+    let first = slots & (table.len() - 1)
+    let old = table[first]
+    table[first] = entry
+    (old, table[slots >> 32 & (table.len() - 1)])
+}
+
+/// As [[hash_five]] for one place, whose bytes are the lowest ones of `bytes`: puts the place in the table, and returns how far the one that
+/// was there is, minus 1. If that is not less than [[WINDOW]], there is none near with the same bytes.
+@inline(always)
+@overflow(wrap)
+fn back_of(bytes: u64, place: u32, mut table: [u32]) -> u32 {
+    let first = bytes.to_u16().to_i16().to_i32() * M1.to_i32()
+    let second = (bytes >> 16).to_u16().to_i16().to_i32() * M2.to_i32()
+    let mixed = (first + second).to_u32() + (bytes >> 32 & 255).to_u32() * M3.to_u32()
+    let entry = (mixed << 16) + place
+    let slot = (mixed >> SHIFT).to_u64() & (table.len() - 1)
+    let old = table[slot]
+    table[slot] = entry
+    entry - old - 1
+}
+
+/// The slot of the five bytes from each one of the next [[STRIDE]] places on, and what to leave there. The products are of 16 bits, which
+/// take less than those of 32, and the bits in the middle of their sum are the best ones.
+@inline(always)
+@overflow(wrap)
+priv fn hash_five(around: [u8], from: u64, start: simd<u32, 8>, mut slots: [u8; 1024], mut entries: [u8; 1024]) {
+    let windows = std.simd.u8x32.from_array(WINDOWS)
+    let fifths = std.simd.u8x32.from_array(FIFTHS)
+    let times = std.simd.i16x16.from_array([M1, M2, M1, M2, M1, M2, M1, M2, M1, M2, M1, M2, M1, M2, M1, M2])
+    let fifth_times = std.simd.i16x16.splat(M3)
+    let place = start
+    let i: u64 = 0
+    while i < STRIDE {
+        let bytes = twice(std.simd.u8x16.load(around, inside(from + i)))
+        let mixed = products(std.simd.u8x32.swizzle(bytes, windows), times) + products(std.simd.u8x32.swizzle(bytes, fifths), fifth_times)
+        std.simd.u32x8.store(mixed >> std.simd.u32x8.splat(SHIFT), mut slots, i * 4)
+        std.simd.u32x8.store((mixed << std.simd.u32x8.splat(16)) + place, mut entries, i * 4)
+        place = place + std.simd.u32x8.splat(8)
+        i += 8
+    }
+}
+priv const M1: i16 = 0x6dd5
+priv const M2: i16 = 0x4f3b
+priv const M3: i16 = 0x35a7
+priv const SHIFT: u32 = 10
+/// The byte after each window of four, alone in 32 bits. Those of 128 or more are 0.
+priv const FIFTHS: [u8; 32] = [
+    4, 255, 255, 255, 5, 255, 255, 255, 6, 255, 255, 255, 7, 255, 255, 255, 8, 255, 255, 255, 9, 255, 255, 255, 10, 255, 255, 255, 11, 255, 255, 255,
+]
+
+/// The products of the halves of each 32 bits, together.
+@inline(always)
+priv fn products(bytes: simd<u8, 32>, times: simd<i16, 16>) -> simd<u32, 8> {
+    let sums = std.simd.i16x16.madd(std.simd.i16x16.load(std.simd.u8x32.to_array(bytes), 0), times)
+    let out = [0u8; 32]
+    std.simd.i32x8.store(sums, mut out, 0)
+    std.simd.u32x8.load(out, 0)
+}
+
+/// The slot of each one of the next [[STRIDE]] places, and what to leave there.
+@inline(always)
+@overflow(wrap)
+priv fn hash(
+    around: [u8], from: u64, start: simd<u32, 8>, bits: u64, key: u64, mut slots: [u8; 1024], mut entries: [u8; 1024],
+) {
+    let windows = std.simd.u8x32.from_array(WINDOWS)
+    let next = windows + std.simd.u8x32.splat((key - 4).to_u8())
+    let i: u64 = 0
+    while i < STRIDE {
+        let bytes = twice(std.simd.u8x16.load(around, inside(from + i)))
+        let four = words(std.simd.u8x32.swizzle(bytes, windows))
+        let mixed = if key == 3 { four << std.simd.u32x8.splat(8) } else { four }
+        mixed = mixed * std.simd.u32x8.splat(TIMES)
+        if key > 4 { mixed = mixed + words(std.simd.u8x32.swizzle(bytes, next)) * std.simd.u32x8.splat(0x85eb_ca77) }
+        std.simd.u32x8.store(mixed >> std.simd.u32x8.splat(32 - bits.to_u32()), mut slots, i * 4)
+        let place = start + std.simd.u32x8.splat(i.to_u32())
+        std.simd.u32x8.store((mixed << std.simd.u32x8.splat(16)) + place, mut entries, i * 4)
+        i += 8
+    }
+}
+
+/// The same 16 bytes in both halves.
+@inline(always)
+fn twice(half: simd<u8, 16>) -> simd<u8, 32> {
+    let one = std.simd.u8x16.to_array(half)
+    let both = [0u8; 32]
+    for i in 0..16u64 {
+        both[i] = one[i]
+        both[i + 16] = one[i]
+    }
+    std.simd.u8x32.from_array(both)
+}
+
+@inline(always)
+priv fn both_of(first: simd<u8, 16>, second: simd<u8, 16>) -> simd<u8, 32> {
+    let one = std.simd.u8x16.to_array(first)
+    let other = std.simd.u8x16.to_array(second)
+    let both = [0u8; 32]
+    for i in 0..16u64 {
+        both[i] = one[i]
+        both[i + 16] = other[i]
+    }
+    std.simd.u8x32.from_array(both)
+}
+
+/// The bytes, four at a time.
+@inline(always)
+fn words(bytes: simd<u8, 32>) -> simd<u32, 8> { std.simd.u32x8.load(std.simd.u8x32.to_array(bytes), 0) }
+
+/// How many bytes from `from` on are as those `far` before, up to the longest copy, if `known` are.
+@overflow(wrap)
+fn same_bytes(around: [u8], from: u64, far: u64, known: u64) -> u64 {
+    let n = known
+    while n < LONGEST {
+        let same = (std.simd.u8x32.load(around, from + n) == std.simd.u8x32.load(around, from + n - far)).bitmask()
+        if ~same != 0 { return std.num.min(n + (~same).trailing_zeros().to_u64(), LONGEST) }
+        n += 32
+    }
+    LONGEST
+}
+
+/// How many bits a table for an input of `size` bytes has, `most` at most.
+fn bits_for(size: u64, most: u64) -> u64 {
+    if size <= 1024 { 10 } else if size <= 2048 { 11 } else if size <= 4096 { 12 } else if size <= 16384 { FEW_BITS } else { most }
+}
+
+/// Makes room in the table for 2^`bits` entries, and empties them.
+fn clear(mut table: Vec<u32>, bits: u64) {
+    if table.len() < 1 << bits { table = Vec.filled(1 << bits, 0) } else { std.slice.fill(mut table[0..1 << bits], 0) }
+}
+
+/// The same for one of [[find_last]].
+fn clear_last(mut table: Vec<u16>, bits: u64) {
+    if table.len() < 1 << bits { table = Vec.filled(1 << bits, 0) } else { std.slice.fill(mut table[0..1 << bits], 0) }
+}

@@ -1,0 +1,138 @@
+/// Runs the programs, in turns, and keeps the least that each one takes.
+namespace compare
+
+/// A library, the version of it that tools/rivals and compare/go have, and the levels that are compared, with [[OPEN]] if it decompresses.
+struct Rival { who: str, name: str, levels: str }
+
+/// Its name without the version.
+fn Rival.short(r: Rival) -> str { if r.who == "std" { "Blood's std" } else { r.name.split(" ")[0].clone() } }
+
+/// All that there are, this library first. Level 0 leaves the bytes as they are, but in ISA-L, where it is the fastest one that compresses. Besides
+/// those from 0 to 9, the Go ones have -2, which only looks at how frequent each byte is, and klauspost's has -3, which keeps nothing from one
+/// write to the next. The level of Zopfli is how many times it tries: 15 are what it does by itself. Level 1 of ECT is that of zlib. These two
+/// only compress.
+fn rivals() -> Vec<Rival> {
+    [
+        Rival { who: "ours", name: "bzip", levels: "none 0 1 2 3 4 5 6 7 8 9 10 11 12 -1" }
+        Rival { who: "std", name: "Blood's std 0.0.28", levels: "0 1 2 3 4 5 6 7 8 9 -1" }
+        Rival { who: "libdeflate", name: "libdeflate 1.27", levels: "0 1 2 3 4 5 6 7 8 9 10 11 12 -1" }
+        Rival { who: "isa-l", name: "ISA-L 2.32.1", levels: "0 1 2 3 -1" }
+        Rival { who: "zlib-ng", name: "zlib-ng 2.3.3", levels: "0 1 2 3 4 5 6 7 8 9 -1" }
+        Rival { who: "zlib-rs", name: "zlib-rs 0.6.10", levels: "0 1 2 3 4 5 6 7 8 9 -1" }
+        Rival { who: "zlib", name: "zlib 1.4", levels: "0 1 2 3 4 5 6 7 8 9 -1" }
+        Rival { who: "klauspost", name: "klauspost 1.21.0", levels: "-3 -2 0 1 2 3 4 5 6 7 8 9 -1" }
+        Rival { who: "go", name: "Go 1.27.5", levels: "-2 0 1 2 3 4 5 6 7 8 9 -1" }
+        Rival { who: "zopfli", name: "Zopfli 1.0.3", levels: "5 15" }
+        Rival { who: "ect", name: "ECT", levels: "2 3 4 5 6 7 8 9" }
+    ]
+}
+
+const SETS: [str; 3] = ["small", "medium", "large"]
+const CORPUS: str = "target/corpus"
+/// The same files as `gzip` leaves them by default: with level 6 of zlib.
+const PACKED: str = "target/compare/packed"
+
+/// What one program takes with one level and one set of files.
+struct Row {
+    set: str
+    who: str
+    /// Or [[OPEN]].
+    level: str
+    /// What comes out.
+    size: u64
+    ns: u64
+    kib: u64
+}
+
+/// How many times everything is measured, but what takes longer than this once: other programs come and go in less.
+const PASSES: u64 = 5
+const LONG_NS: u64 = 5_000_000_000
+/// How long each time, at least.
+priv const LEAST_MS: u64 = 100
+
+/// Measures everything on this core, and keeps it in target/compare/NAME.txt after each pass.
+fn measure(name: str, sets: Vec<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failed } {
+    let rows = measured_apart(name, sets)?
+    for set in sets { pack_all(set)? }
+    for pass in 0..PASSES {
+        for set in sets {
+            for rival in rivals() {
+                for level in rival.levels.split(" ") { add(mut rows, set, rival.who, level)? }
+            }
+            save(name, rows)?
+        }
+        say("${pass + 1} of $PASSES")?
+    }
+}
+
+/// What tools/compare-apart has of these sets, which is all of it so long that it is not measured again.
+priv fn measured_apart(name: str, sets: Vec<str>) -> Vec<Row> needs { std.sys.Fs } fails { Failed } {
+    if !(std.sys.Fs.exists("target/compare/apart-$name.txt") ?? false) { return [] }
+    let rows = load("apart-$name")?
+    rows.retain(|row| sets.contains(row.set))
+    rows
+}
+
+/// Measures it once more, if it is not long.
+priv fn add(mut rows: Vec<Row>, set: str, who: str, level: str) needs { std.sys.Fs, std.sys.Process } fails { Failed } {
+    let at = row_of(rows, set, who, level)
+    if at is .Some(i) && rows[i].ns > LONG_NS { return }
+    let out = run_program(who, level, LEAST_MS, files_of(set, level == OPEN)?, .None)?
+    let words = out.trim().split(" ")
+    if words.len() != 3 { fail Failed { why: "$who: $out" } }
+    let row = Row { set: set.clone(), who: who.clone(), level: level.clone(), size: number(words[0])?, ns: number(words[1])?, kib: number(words[2])? }
+    let .Some(i) = at else { rows.push(move row); return }
+    if rows[i].size != row.size { fail Failed { why: "$who $level does not always write the same" } }
+    rows[i].ns = std.num.min(rows[i].ns, row.ns)
+    rows[i].kib = std.num.max(rows[i].kib, row.kib)
+}
+
+/// Runs the program of `who`, which writes what comes out in the file `to`, if there is one.
+fn run_program(who: str, level: str, ms: u64, files: Vec<str>, to: Option<str>) -> str needs { std.sys.Process } fails { Failed } {
+    let cmd = std.sys.command("env")
+    if to is .Some(path) { cmd.args.push("OUT=$path") }
+    cmd.args.push("target/compare/bin/$who")
+    for word in [level.clone(), "1", "$ms"] { cmd.args.push(word.clone()) }
+    for file in files { cmd.args.push(file.clone()) }
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output } => fail Failed { why: "$who $level: ${output.stderr.trim()}" }
+        e => fail Failed { why: "$e" }
+    }
+    out.stdout
+}
+
+/// Those of a set, compressed or not, in the order of their names.
+fn files_of(set: str, is_packed: bool) -> Vec<str> needs { std.sys.Fs } fails { Failed } {
+    let dir = "${if is_packed { PACKED } else { CORPUS }}/$set"
+    let out: Vec<str> = []
+    for entry in std.sys.Fs.list(dir) catch { e => fail Failed { why: "$e: run tools/corpus large" } } { out.push("$dir/${entry.name}") }
+    out.sort()
+    out
+}
+
+/// Leaves a set in [[PACKED]], if it isn't there.
+priv fn pack_all(set: str) needs { std.sys.Fs, std.sys.Process } fails { Failed } {
+    std.sys.Fs.make_dir_all("$PACKED/$set") catch { e => fail Failed { why: "$e" } }
+    let files = files_of(set, false)?
+    if files_of(set, true)?.len() == files.len() { return }
+    for file in files { let _ = run_program("zlib", "6", 0, [file.clone()], .Some("$PACKED/$set/${file[CORPUS.len() + set.len() + 2..]}.gz"))? }
+}
+
+fn save(name: str, rows: Vec<Row>) needs { std.sys.Fs } fails { Failed } {
+    let text = ""
+    for r in rows { text.push("${r.set} ${r.who} ${r.level} ${r.size} ${r.ns} ${r.kib}\n") }
+    std.sys.Fs.write("target/compare/$name.txt", std.bytes.of_str(text)) catch { e => fail Failed { why: "$e" } }
+}
+
+/// What was measured with that name.
+fn load(name: str) -> Vec<Row> needs { std.sys.Fs } fails { Failed } {
+    let path = "target/compare/$name.txt"
+    let bytes = std.sys.Fs.read(path) catch { e => fail Failed { why: "$e: nothing was measured" } }
+    let rows: Vec<Row> = []
+    for line in std.text.from_utf8_lossy(bytes).lines() {
+        let w = line.split(" ")
+        if w.len() != 6 { fail Failed { why: "$path: $line" } }
+        rows.push(Row { set: w[0].clone(), who: w[1].clone(), level: w[2].clone(), size: number(w[3])?, ns: number(w[4])?, kib: number(w[5])? })
+    }
+    rows
+}

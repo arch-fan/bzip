@@ -1,0 +1,62 @@
+/// What the programs of the libraries in Blood do: the same as compare/c/runner.c, with the same words: LEVEL ROUNDS MILLISECONDS FILE...
+/// Each one has only its library, since what the compiler does with one depends on what else there is in the program.
+namespace compare
+
+/// The level that means to decompress, and the one of this library without copies.
+const OPEN: str = "-1"
+const NO_COPIES: str = "none"
+
+/// What is used again for each file, all of which go at one level. The other two functions answer how many bytes they leave in `out`, over what
+/// there was.
+trait Library {
+    fn new(level: str) -> Self fails { Failed }
+    fn pack(mut l: Self, input: [u8], mut out: Vec<u8>) -> u64 fails { Failed }
+    fn open(mut l: Self, input: [u8], mut out: Vec<u8>) -> u64 fails { Failed }
+}
+
+fn options_of(level: str) -> bzip.EncodeOptions fails { Failed } {
+    if level == OPEN { return bzip.EncodeOptions.standard() }
+    if level == NO_COPIES { return .{ copies: false } }
+    .{ level: bzip.Level(number(level)?.to_u8()) }
+}
+
+fn run_alone<L: Library + std.Storable>(words: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    try { measure_files<L>(words)? } catch {
+        Failed { why } => {
+            std.sys.Stdio.eprintln(why)
+            return 1
+        }
+    }
+    0
+}
+
+priv fn measure_files<L: Library + std.Storable>(words: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { Failed } {
+    if words.len() < 4 { fail Failed { why: "usage: LEVEL ROUNDS MILLISECONDS FILE..." } }
+    let level = words[0]
+    let (rounds, enough) = (number(words[1])?, number(words[2])? * 1_000_000)
+    let files: Vec<Vec<u8>> = []
+    let room: u64 = 0
+    for path in words[3..] {
+        let file = std.sys.Fs.read(path) catch { e => fail Failed { why: "$e" } }
+        room = std.num.max(room, if level == OPEN { size_inside(file) } else { file.len() + file.len() / 1000 + 100 })
+        files.push(move file)
+    }
+    let out: Vec<u8> = Vec.filled(room, 1)
+    let before = std.perf.rss_bytes() ?? 0
+    let l = Library.new<L>(level)?
+    let (best, spent, round, size) = (std.u64.MAX, 0u64, 0u64, 0u64)
+    while round < rounds || spent < enough {
+        size = 0
+        let start = std.perf.now_ns()
+        for i in 0..files.len() { size += if level == OPEN { l.open(files[i], mut out)? } else { l.pack(files[i], mut out)? } }
+        let took = std.perf.now_ns() - start
+        spent += took
+        best = std.num.min(best, took)
+        round += 1
+    }
+    // What the system says of each one is not of the same moment, and the peak can come out smaller.
+    say("$size $best ${(std.perf.peak_rss_bytes() ?? before).saturating_sub(before) / 1024}")?
+}
+
+/// At the end of a gzip file is how much comes out.
+fn size_inside(file: [u8]) -> u64 { if file.len() < 4 { 0 } else { std.bytes.load_u32_le(file, file.len() - 4).to_u64() } }

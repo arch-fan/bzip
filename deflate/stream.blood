@@ -1,0 +1,202 @@
+/// An input that comes in pieces.
+namespace bzip.deflate
+
+/// What is kept of it: the window, what has not been looked at, and what is in blocks that aren't written yet, for one that takes less as it is.
+struct Stream {
+    deflater: Deflater
+    options: bzip.EncodeOptions
+    engine: Engine
+    /// About how many bytes there will be.
+    size: u64
+    /// Whether the search has started. Until then the size can still be the right one.
+    is_started: bool
+    /// What there is of the input, after [[BEFORE]] bytes.
+    room: Vec<u8>
+    /// How much of the input is before the byte at [[BEFORE]] of the room, and how much there is in all.
+    base: u64
+    end: u64
+    /// Where the next part starts, which is at a multiple of [[ALIGNED]], and how many of its bytes already have tokens.
+    at: u64
+    done: u64
+    /// Whether all is out, up to a whole byte.
+    is_flushed: bool
+}
+
+/// The searches look at this many places at a time.
+priv const ALIGNED: u64 = 256
+
+/// How many bytes before the next part can wait for their block to be written. The tokens of a block that takes more than what it is
+/// made of are of no more bytes than these.
+priv const WAITING: u64 = 131072
+
+/// How far the input goes in the room: with what comes in between two times that all is moved to the start.
+priv const FULL: u64 = BEFORE + WAITING + PART + AFTER + 65536
+
+fn Stream.new(options: bzip.EncodeOptions) -> Stream {
+    let s = Stream {
+        deflater: Deflater.new(), options, engine: engine_of(options), size: 0, is_started: false, room: [], base: 0, end: 0, at: 0, done: 0,
+        is_flushed: true,
+    }
+    s.restart()
+    s
+}
+
+/// Starts another input, with the memory of the one before, which has to be finished.
+fn Stream.restart(mut s: Stream) {
+    s.size = if s.options.size_hint == 0 { 1 << 40 } else { s.options.size_hint }
+    // There is nothing before the start, as in a new one: the searches read there, though they copy nothing from it.
+    if s.base > 0 { std.slice.fill(mut s.room[0..BEFORE], 0) }
+    s.is_started = false
+    s.base = 0
+    s.end = 0
+    s.at = 0
+    s.done = 0
+    s.is_flushed = true
+}
+
+/// Takes `data`, which it adds to `sum`, and writes what is ready.
+@overflow(wrap)
+fn Stream.push(mut s: Stream, data: [u8], mut sum: bzip.inflate.Sum, mut out: Vec<u8>) {
+    if s.engine == .Raw {
+        s.push_raw(data, mut sum, mut out)
+        return
+    }
+    sum.pos = 0
+    sum.add(data, data.len())
+    if s.engine == .Dense {
+        s.start([])
+        s.deflater.dense[0].push(data, mut out)
+        s.is_flushed = s.is_flushed && data.is_empty()
+        return
+    }
+    let from: u64 = 0
+    while from < data.len() {
+        let start = BEFORE + s.end - s.base
+        let n = std.num.min(data.len() - from, FULL - start)
+        s.make_room(start + n)
+        let _ = std.slice.copy_from(mut s.room[start..start + n], data[from..from + n])
+        from += n
+        s.end += n
+        s.is_flushed = false
+        while s.end - s.at >= s.step() + AFTER { s.part(s.step(), mut out) }
+        if BEFORE + s.end - s.base == FULL { s.slide() }
+    }
+}
+
+/// The same without compressing. What fills a block goes straight to it, and only the rest waits in the room, from its start. A full one waits
+/// too until there is more, because it could be the last one.
+@overflow(wrap)
+priv fn Stream.push_raw(mut s: Stream, data: [u8], mut sum: bzip.inflate.Sum, mut out: Vec<u8>) {
+    let from: u64 = 0
+    while s.room.len() + data.len() - from > MOST_RAW {
+        let n = MOST_RAW - s.room.len()
+        push_raw_start(MOST_RAW, false, mut out)
+        out.push_bytes(s.room)
+        sum.push_copy(data[from..from + n], mut out)
+        s.room.clear()
+        from += n
+    }
+    sum.push_copy(data[from..], mut s.room)
+    s.is_flushed = s.is_flushed && data.is_empty()
+}
+
+/// Writes what waits without compressing.
+priv fn Stream.end_raw(mut s: Stream, is_last: bool, mut out: Vec<u8>) {
+    push_raw_start(s.room.len(), is_last, mut out)
+    out.push_bytes(s.room)
+    s.room.clear()
+}
+
+/// Writes all that there is, and what makes it end in a whole byte.
+fn Stream.flush(mut s: Stream, mut out: Vec<u8>) {
+    if s.is_flushed { return }
+    s.is_flushed = true
+    if s.engine == .Raw {
+        if !s.room.is_empty() { s.end_raw(false, mut out) }
+        // An empty block is how everybody ends a flush.
+        s.end_raw(false, mut out)
+        return
+    }
+    if s.engine == .Dense {
+        s.deflater.dense[0].finish(false, mut out)
+        return
+    }
+    s.rest(mut out)
+    s.deflater.finish(s.room.view_of()[std.num.min(BEFORE, s.room.len())..], false, mut out)
+    // The next part starts a bit before.
+    let next = s.at + s.done
+    s.at = next & ~(ALIGNED - 1)
+    s.done = next - s.at
+}
+
+/// Writes all that there is, and the end.
+fn Stream.finish(mut s: Stream, mut out: Vec<u8>) {
+    if s.engine == .Raw {
+        s.end_raw(true, mut out)
+        return
+    }
+    if s.engine == .Dense {
+        s.start([])
+        s.deflater.dense[0].finish(true, mut out)
+        return
+    }
+    if !s.is_started { s.size = s.end }
+    s.rest(mut out)
+    s.start([])
+    s.deflater.finish(s.room.view_of()[std.num.min(BEFORE, s.room.len())..], true, mut out)
+}
+
+/// Makes the tokens of all that is left.
+@overflow(wrap)
+priv fn Stream.rest(mut s: Stream, mut out: Vec<u8>) {
+    if s.at + s.done == s.end { return }
+    // Zeros after it.
+    let end = BEFORE + s.end - s.base
+    s.make_room(end + PART + AFTER)
+    std.slice.fill(mut s.room[end..end + PART + AFTER], 0)
+    while s.at + s.done < s.end { s.part(std.num.min(s.end - s.at, s.step()), mut out) }
+}
+
+/// How many bytes are looked at at a time: without tokens, those that a block can have as it is.
+priv fn Stream.step(s: Stream) -> u64 { if s.engine == .Bytes { MOST_RAW } else { PART } }
+
+/// Makes the tokens of the next `size` bytes, which has all that a part needs around.
+@overflow(wrap)
+priv fn Stream.part(mut s: Stream, size: u64, mut out: Vec<u8>) {
+    if !s.is_started { s.start(s.room.view_of()[BEFORE..BEFORE + std.num.min(s.end, 4096)].to_vec()) }
+    let from = s.at - s.base
+    if s.engine == .Bytes {
+        let own = s.room.view_of()[BEFORE + from + s.done..BEFORE + from + size]
+        s.deflater.blocks.pen.bytes(own, false, mut out)
+        s.done = 0
+        s.at += size
+        return
+    }
+    let left = s.end - s.at
+    s.done = s.deflater.part(s.room.view_of()[from..from + AROUND], s.at, size, left, s.done)
+    if s.engine == .Plan && left < PART + AFTER { s.deflater.plan.forget_end(s.room.view_of()[from..from + AROUND], s.at, size, left) }
+    s.at += size
+    s.deflater.keep(s.room.view_of()[BEFORE..], s.base, mut out)
+}
+
+/// Starts the search, if it has not.
+priv fn Stream.start(mut s: Stream, start: [u8]) {
+    if s.is_started { return }
+    s.deflater.restart(s.options, s.size, start)
+    s.is_started = true
+}
+
+/// Makes the room of `size` bytes at least.
+priv fn Stream.make_room(mut s: Stream, size: u64) {
+    if s.room.len() < size { s.room.resize_u8(std.num.min(std.num.max(size, 2 * s.room.len()), FULL + PART + AFTER), 0) }
+}
+
+/// Moves what is still needed to the start of the room.
+@overflow(wrap)
+priv fn Stream.slide(mut s: Stream) {
+    let needed = if s.engine == .Bytes { s.at } else { std.num.min(s.at, s.deflater.blocks.waiting_from()) }
+    let base = std.num.max(needed, s.at.saturating_sub(WAITING))
+    let gone = base - s.base
+    s.room.copy_within(0, gone, BEFORE + s.end - base)
+    s.base = base
+}

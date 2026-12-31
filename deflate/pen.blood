@@ -1,0 +1,129 @@
+/// Writes blocks, one after another.
+namespace bzip.deflate
+
+struct Pen {
+    /// If more ways to say the codes are looked at.
+    is_dense: bool
+    codes: Codes
+    spelling: Spelling
+    writer: Writer
+}
+
+fn Pen.new(is_dense: bool) -> Pen { Pen { is_dense, codes: Codes.new(), spelling: Spelling.new(), writer: Writer.new() } }
+
+/// With which codes a block is written.
+@derive(Copy)
+enum Words {
+    /// None: it is already written, as it is.
+    None
+    Own
+    Known
+}
+
+/// Writes the block of `tokens`, in which each symbol comes up `counts` times, in the way that takes the least. They are `size` bytes, which
+/// can be written as they are if `data` has them all.
+fn Pen.block(mut p: Pen, tokens: [u32], counts: [u32; 320], data: [u8], size: u64, is_last: bool, mut out: Vec<u8>) {
+    let words = p.start(counts, LONGEST_WORD, data, size, is_last, mut out)
+    let dst = out.view_of_mut()
+    match words {
+        .None => return
+        .Own => {
+            p.spelling.fill(p.codes)
+            p.spelling.write(tokens, mut p.writer, mut dst)
+        }
+        .Known => KNOWN.write(tokens, mut p.writer, mut dst)
+    }
+    let at = p.writer.at
+    out.truncate(at)
+}
+
+/// Writes the start of that block, and leaves room for the rest. Its own words, for what isn't a distance, are of `longest` bits at most.
+@overflow(wrap)
+fn Pen.start(
+    mut p: Pen, counts: [u32; 320], longest: u64, data: [u8], size: u64, is_last: bool, mut out: Vec<u8>,
+) -> Words {
+    let all = counts
+    all[END] = 1
+    let own = if p.is_dense { p.codes.fit_closely(all) } else { p.codes.fit(all, longest) }
+    let known = known_bits(all)
+    let as_is = if data.len() < size { u64.MAX } else { (size / MOST_RAW + 1) * 40 + size * 8 }
+    let before = out.len()
+    // The bits that wait are of the last byte written.
+    let bits = std.num.min(own, known)
+    if as_is <= bits {
+        p.raw(data[0..size], is_last, mut out)
+        return .None
+    }
+    out.resize_u8(before + bits / 8 + 2 + SLACK, 0)
+    let dst = out.view_of_mut()
+    p.writer.at = before
+    if own <= known {
+        p.codes.write_start(is_last, mut p.writer, mut dst)
+        return .Own
+    }
+    p.writer.put(mut dst, if is_last { 3 } else { 2 }, 3)
+    .Known
+}
+
+/// The most bytes that a block without compressing has.
+const MOST_RAW: u64 = 65535
+
+/// How many bytes [[Pen.raw]] writes for `size` of them, if it starts in a whole byte.
+fn raw_size(size: u64) -> u64 { size + 5 * std.num.max(size / MOST_RAW + if size % MOST_RAW > 0 { 1 } else { 0 }, 1) }
+
+/// Writes blocks without compressing, one at least, and the last one ends in a whole byte.
+@inline(never)
+@overflow(wrap)
+fn Pen.raw(mut p: Pen, data: [u8], is_last: bool, mut out: Vec<u8>) {
+    let from: u64 = 0
+    loop {
+        let n = std.num.min(data.len() - from, MOST_RAW)
+        let start = out.len()
+        out.resize_u8(start + 6 + SLACK, 0)
+        let dst = out.view_of_mut()
+        p.writer.at = start
+        p.writer.put(mut dst, if is_last && from + n == data.len() { 1 } else { 0 }, 3)
+        p.writer.put(mut dst, 0, (8 - p.writer.count) & 7)
+        p.writer.put(mut dst, n | (n ^ MOST_RAW) << 16, 32)
+        let end = p.writer.at
+        out.truncate(end)
+        out.push_bytes(data[from..from + n])
+        from += n
+        if from == data.len() { break }
+    }
+}
+
+/// Writes what goes before `size` bytes without compressing, if all is in a whole byte.
+@overflow(wrap)
+fn push_raw_start(size: u64, is_last: bool, mut out: Vec<u8>) {
+    out.push(if is_last { 1 } else { 0 })
+    // The size, and the same with all its bits changed.
+    out.push_u32_le((size | (size ^ MOST_RAW) << 16).to_u32())
+}
+
+/// Writes all of `data` to the start of `room`, in blocks without compressing and to the end of the stream. Returns how many bytes it is, or
+/// `None` if they don't fit.
+@overflow(wrap)
+fn raw_to(data: [u8], mut sum: bzip.inflate.Sum, mut room: [u8]) -> Option<u64> {
+    let size = raw_size(data.len())
+    if size > room.len() { return .None }
+    let (from, at): (u64, u64) = (0, 0)
+    loop {
+        let end = from + std.num.min(data.len() - from, MOST_RAW)
+        let n = end - from
+        room[at] = if end == data.len() { 1 } else { 0 }
+        // The size, and the same with all its bits changed.
+        std.bytes.store_u32_le_slice(mut room, at + 1, (n | (n ^ 0xffff) << 16).to_u32())
+        at += 5
+        sum.add_copy(data[from..end], mut room[at..at + end - from])
+        at += end - from
+        from = end
+        if from == data.len() { return .Some(size) }
+    }
+}
+
+/// Writes the last bits, up to a whole byte.
+fn Pen.end(mut p: Pen, mut out: Vec<u8>) {
+    if p.writer.count > 0 { out.push(p.writer.waiting.to_u8()) }
+    p.writer = Writer.new()
+}

@@ -1,0 +1,551 @@
+/// Which tokens go in each block, and how each block is written.
+///
+/// Where a block ends is not decided until it is known what comes after. Each few tokens there is a cut: a place where a block can end and
+/// another one start. For each cut it is known which blocks up to it take the least, as if what comes after were nothing; for that, the
+/// last of those blocks can start only at some of the cuts before, the ones that are still open.
+namespace bzip.deflate
+
+/// The most tokens in a block, or a few more.
+priv const MOST: u64 = 65536
+/// About how many tokens there are between two cuts, if they are enough for that.
+priv const STEP: u64 = 512
+/// How many cuts can be known.
+priv const CUTS: u64 = 16
+/// How much worse than the best one the blocks that go on from a cut can be for it to be still open, in 16ths of a bit.
+priv const WORSE: u64 = 1000 * 16
+
+/// A place where a block could end.
+priv struct Cut {
+    is_known: bool
+    /// How many tokens are before it, and how many bytes of the input.
+    place: u64
+    to: u64
+    /// The cut where the block that ends here starts, and what that one and those before it take.
+    before: u64
+    cost: u64
+    /// How many times each symbol comes up in that block, and from here on.
+    counts: [u32; 320]
+    after: [u32; 320]
+}
+
+priv fn Cut.new() -> Cut { Cut { is_known: false, place: 0, to: 0, before: 0, cost: 0, counts: [0; 320], after: [0; 320] } }
+
+/// How much to look for where a block ends.
+@derive(Copy)
+struct Care {
+    /// The most cuts in a part, and how many can be open: from 2 to 7.
+    steps: u64
+    open: u64
+    /// How many tokens there are between two cuts at least, but for the last one.
+    fewest: u64
+    /// How much a block has to save to be apart, in bits, and whether to look for the exact place where it starts.
+    least: f32
+    is_exact: bool
+}
+
+/// The tokens that aren't written yet, and what is needed to write them.
+struct Blocks {
+    care: Care
+    tokens: Vec<u32>
+    /// How many there are, and how many are before the last cut.
+    made: u64
+    kept: u64
+    cuts: Vec<Cut>
+    /// The cuts that are open, from the first one to the last one, and how many.
+    open: [u64; 8]
+    opens: u64
+    /// The cut that is written up to, and the last one.
+    first: u64
+    last: u64
+    /// How many bytes of the input the tokens before the last cut are.
+    kept_bytes: u64
+    /// How much of the input is before the data that these functions are given: what is not in it any more can't be written as it is.
+    base: u64
+    /// How many times each half of a token has come up in all the input, and what that was at the last cut.
+    halves: Halves
+    seen: [u32; 320]
+    seen_bytes: u32
+    pen: Pen
+}
+
+fn Blocks.new() -> Blocks {
+    Blocks {
+        care: Care { steps: 1, open: 2, fewest: 0, least: 0.0, is_exact: false }, tokens: [], made: 0, kept: 0, cuts: [], open: [0; 8],
+        opens: 1, first: 0, last: 0, kept_bytes: 0, base: 0, halves: Halves.new(), seen: [0; 320], seen_bytes: 0, pen: Pen.new(false),
+    }
+}
+
+/// Starts again, for an input of about `size` bytes.
+fn Blocks.restart(mut b: Blocks, size: u64, care: Care) {
+    b.care = care
+    b.make_room(size)
+    if b.cuts.is_empty() {
+        for _ in 0..CUTS { b.cuts.push(Cut.new()) }
+    }
+    b.kept = 0
+    b.kept_bytes = 0
+    b.base = 0
+    b.halves = Halves.new()
+    b.seen = [0; 320]
+    b.seen_bytes = 0
+    b.cuts[0].place = 0
+    b.cuts[0].to = 0
+    b.start_at(0)
+}
+
+/// Makes room for the tokens of an input of about `size` bytes, and forgets those that there were.
+fn Blocks.make_room(mut b: Blocks, size: u64) {
+    let room = std.num.min(size, MOST) + PART + 64
+    if b.tokens.len() < room { b.tokens = Vec.filled(room, 0) }
+    b.made = 0
+    b.pen.writer = Writer.new()
+}
+
+/// Forgets all the cuts but `cut`, up to which all is written.
+priv fn Blocks.start_at(mut b: Blocks, cut: u64) {
+    for i in 0..CUTS { b.cuts[i].is_known = i == cut }
+    b.cuts[cut].cost = 0
+    b.cuts[cut].after = [0; 320]
+    b.first = cut
+    b.last = cut
+    b.open[0] = cut
+    b.opens = 1
+}
+
+/// Whether the tokens made after the last call to [[Blocks.keep]] can wait for others.
+@overflow(wrap)
+fn Blocks.can_wait(b: Blocks) -> bool { b.made - b.kept < b.care.fewest && b.made + PART + 64 <= b.tokens.len() }
+
+/// Whether all of them have been taken by it.
+fn Blocks.has_all(b: Blocks) -> bool { b.made == b.kept }
+
+/// Takes the tokens made after the last call, and writes the blocks that are decided with them. Returns how many times each symbol comes
+/// up in those tokens.
+@overflow(wrap)
+fn Blocks.keep(mut b: Blocks, data: [u8], mut out: Vec<u8>) -> [u32; 320] {
+    let start = b.kept
+    let size = b.made - start
+    let steps = std.num.clamp((size + STEP / 2) / STEP, 1, b.care.steps)
+    let all = b.seen
+    for i in 0..steps {
+        let end = start + size * (i + 1) / steps
+        b.halves.count(b.tokens[b.kept..end])
+        b.kept = end
+        // Taking what there was before from it is less than starting again from 0 each time.
+        let bytes = b.halves.bytes()
+        b.kept_bytes += (bytes - b.seen_bytes).to_u64()
+        b.seen_bytes = bytes
+        let counts = b.halves.symbols()
+        let seen = counts
+        subtract(mut counts, b.seen)
+        b.seen = seen
+        b.cut_here(counts)
+        b.decide(data, mut out)
+    }
+    // Those that are not written yet go to the start, for all of them to be always in the same memory, and near.
+    let written = b.cuts[b.first].place
+    if written > 0 || b.made + PART + 64 > b.tokens.len() {
+        b.tokens.copy_within(0, written, b.made - written)
+        for i in 0..CUTS { b.cuts[i].place -= written }
+        b.made -= written
+        b.kept = b.made
+        // Still none, if the input is longer than what was said.
+        if b.made + PART + 64 > b.tokens.len() {
+            let tokens: Vec<u32> = Vec.filled(MOST + PART + 64, 0)
+            let _ = std.slice.copy_from(mut tokens[0..b.made], b.tokens[0..b.made])
+            b.tokens = move tokens
+        }
+    }
+    let own = b.seen
+    subtract(mut own, all)
+    own
+}
+
+/// Adds a cut after the last tokens, in which the symbols come up `counts` times.
+@overflow(wrap)
+priv fn Blocks.cut_here(mut b: Blocks, counts: [u32; 320]) {
+    let costs = [0u64; 8]
+    let best: u64 = 0
+    for i in 0..b.opens {
+        let cut = b.open[i & 7]
+        add(mut b.cuts[cut].after, counts)
+        costs[i & 7] = b.cuts[cut].cost + cost_of(b.cuts[cut].after, b.care.least)
+        if costs[i & 7] < costs[best] { best = i }
+    }
+    let cost = costs[best]
+    let before = b.open[best]
+    // The ones that are not worth it any more.
+    let opens: u64 = 0
+    for i in 0..b.opens {
+        if costs[i & 7] >= cost + WORSE { continue }
+        b.open[opens & 7] = b.open[i & 7]
+        costs[opens & 7] = costs[i & 7]
+        opens += 1
+    }
+    b.opens = opens
+    if opens == b.care.open { b.close_one(costs, cost) }
+    b.forget()
+    let new: u64 = 0
+    while new + 1 < CUTS && b.cuts[new].is_known { new += 1 }
+    b.cuts[new].is_known = true
+    b.cuts[new].place = b.kept
+    b.cuts[new].to = b.kept_bytes
+    b.cuts[new].before = before
+    b.cuts[new].cost = cost
+    b.cuts[new].counts = b.cuts[before].after
+    b.cuts[new].after = [0; 320]
+    b.open[b.opens & 7] = new
+    b.opens += 1
+    b.last = new
+}
+
+/// Closes the cut that promises the least: it is worse than the best one after many tokens, or is near others.
+@overflow(wrap)
+priv fn Blocks.close_one(mut b: Blocks, costs: [u64; 8], best: u64) {
+    let worst: u64 = 0
+    let least: u64 = 0
+    for i in 0..b.opens {
+        if costs[i] == best { continue }
+        let place = b.cuts[b.open[i]].place
+        let before = if i == 0 { 0 } else { b.cuts[b.open[i - 1]].place }
+        let after = if i + 1 == b.opens { b.kept } else { b.cuts[b.open[i + 1]].place }
+        let room = after - before + if i == 0 { 1000 * STEP } else { 0 }
+        let badness = (costs[i] - best + 200 * 16) * (b.kept - place + STEP) / (room + 1)
+        if badness >= least {
+            least = badness
+            worst = i
+        }
+    }
+    for i in worst..b.opens - 1 { b.open[i] = b.open[i + 1] }
+    b.opens -= 1
+}
+
+/// Forgets the cuts that are not before an open one.
+priv fn Blocks.forget(mut b: Blocks) {
+    let is_needed = [false; 16]
+    is_needed[b.first] = true
+    for i in 0..b.opens {
+        let cut = b.open[i & 7]
+        while !is_needed[cut] {
+            is_needed[cut] = true
+            cut = b.cuts[cut].before
+        }
+    }
+    for i in 0..CUTS { b.cuts[i].is_known = is_needed[i] }
+}
+
+/// The first cut after what is written, in the way to `cut`.
+priv fn Blocks.first_to(b: Blocks, cut: u64) -> u64 {
+    let at = cut
+    while b.cuts[at].before != b.first { at = b.cuts[at].before }
+    at
+}
+
+/// Writes the blocks that will be so whatever comes after, and others if there are too many tokens or cuts.
+@overflow(wrap)
+priv fn Blocks.decide(mut b: Blocks, data: [u8], mut out: Vec<u8>) {
+    loop {
+        let known: u64 = 0
+        for i in 0..CUTS { known += if b.cuts[i].is_known { 1 } else { 0 } }
+        let is_full = b.made - b.cuts[b.first].place > MOST || known >= CUTS - 1
+        let next = b.first_to(b.last)
+        if !is_full {
+            for i in 0..b.opens {
+                let cut = b.open[i & 7]
+                if cut == b.first || b.first_to(cut) != next { return }
+            }
+        }
+        // Those that don't go through it.
+        let opens: u64 = 0
+        for i in 0..b.opens {
+            let cut = b.open[i & 7]
+            if cut == b.first || b.first_to(cut) != next { continue }
+            b.open[opens & 7] = cut
+            opens += 1
+        }
+        b.opens = opens
+        b.write_up_to(next, data, false, mut out)
+        if b.first == b.last { return }
+    }
+}
+
+/// Writes all that there is. If it `is_last`, that is the end.
+fn Blocks.finish(mut b: Blocks, data: [u8], is_last: bool, mut out: Vec<u8>) {
+    if b.first == b.last && is_last { b.pen.block([], [0; 320], [], 0, true, mut out) }
+    while b.first != b.last {
+        let next = b.first_to(b.last)
+        b.write_up_to(next, data, is_last && next == b.last, mut out)
+    }
+    b.start_at(b.first)
+}
+
+/// Writes the block that ends at the cut `next`.
+priv fn Blocks.write_up_to(mut b: Blocks, next: u64, data: [u8], is_last: bool, mut out: Vec<u8>) {
+    if next != b.last && b.care.is_exact { b.adjust(next) }
+    let start = b.cuts[b.first].place
+    let end = b.cuts[next].place
+    let (from, to) = (b.cuts[b.first].to, b.cuts[next].to)
+    let own = if from < b.base { data[0..0] } else { data[from - b.base..to - b.base] }
+    b.pen.block(b.tokens[start..end], b.cuts[next].counts, own, to - from, is_last, mut out)
+    b.first = next
+    b.forget()
+}
+
+/// Moves a cut to where the two blocks take the least, near where it is.
+@overflow(wrap)
+priv fn Blocks.adjust(mut b: Blocks, cut: u64) {
+    let place = b.cuts[cut].place
+    let next = b.last
+    while b.cuts[next].before != cut { next = b.cuts[next].before }
+    let start = std.num.max(b.cuts[b.first].place + STEP, place) - STEP + 1
+    let end = place + STEP
+    for i in 0..CUTS {
+        if b.cuts[i].is_known && b.cuts[i].before == cut && i != b.first { end = std.num.min(end, b.cuts[i].place - 1) }
+    }
+    end = std.num.min(end, b.kept - 1)
+    if start >= end { return }
+    let best = best_end(b.tokens, b.cuts[cut].counts, b.cuts[next].counts, start, end, place)
+    let halves = Halves.new()
+    halves.count(b.tokens[std.num.min(best, place)..std.num.max(best, place)])
+    let moved = halves.symbols()
+    // What the block before gets, the ones after lose.
+    if best > place {
+        for i in 0..SYMBOLS { moved[i] = 0 - moved[i] }
+    }
+    b.cuts[cut].place = best
+    if best > place { b.cuts[cut].to += halves.bytes().to_u64() } else { b.cuts[cut].to -= halves.bytes().to_u64() }
+    subtract(mut b.cuts[cut].counts, moved)
+    for i in 0..CUTS {
+        if b.cuts[i].is_known && b.cuts[i].before == cut && i != b.first { add(mut b.cuts[i].counts, moved) }
+    }
+    add(mut b.cuts[cut].after, moved)
+    b.count_again(cut)
+}
+
+/// Where in `tokens`, from `start` to `end`, two blocks with those counts take the least if one ends and the other one starts there.
+/// If it doesn't matter, `place`.
+@inline(never)
+@overflow(wrap)
+fn best_end(tokens: [u32], counts: [u32; 320], next_counts: [u32; 320], start: u64, end: u64, place: u64) -> u64 {
+    let ones = lengths_for(counts)
+    let others = lengths_for(next_counts)
+    // What each half of a token takes more in the second one.
+    let first = [0u32; 512]
+    let second = [0u32; 512]
+    for i in 0..256u64 {
+        first[i] = others[i] - ones[i]
+        second[i * 2 + 1] = first[i]
+    }
+    for length in SHORTEST..LONGEST + 1 {
+        let symbol = END + 1 + LENGTH_SYMBOL[length].to_u64()
+        first[253 + length] = others[symbol] - ones[symbol]
+    }
+    for i in 0..30u64 { second[i * 2 + 2] = others[FAR + i] - ones[FAR + i] }
+    let sum: u32 = 0
+    // Half of what fits is 0, for the sums below it to be less.
+    let most: u32 = 0
+    let best = place
+    for i in start..end {
+        let saved = sum + (1 << 31)
+        if saved > most {
+            most = saved
+            best = i
+        }
+        let token = tokens[i]
+        sum += first[(token & 511).to_u64()] + second[(token >> 23).to_u64()]
+    }
+    best
+}
+
+/// Sets again what the blocks up to each cut after `first` take, and up to that one.
+@overflow(wrap)
+priv fn Blocks.count_again(mut b: Blocks, first: u64) {
+    b.cuts[first].cost = b.cuts[b.first].cost + cost_of(b.cuts[first].counts, b.care.least)
+    let place = b.cuts[first].place
+    loop {
+        // One after another, since each one needs the one before.
+        let next = CUTS
+        for i in 0..CUTS {
+            if b.cuts[i].is_known && b.cuts[i].place > place && (next == CUTS || b.cuts[i].place < b.cuts[next].place) { next = i }
+        }
+        if next == CUTS { return }
+        b.cuts[next].cost = b.cuts[b.cuts[next].before].cost + cost_of(b.cuts[next].counts, b.care.least)
+        place = b.cuts[next].place
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+fn add(mut to: [u32; 320], more: [u32; 320]) {
+    for i in 0..SYMBOLS { to[i] += more[i] }
+}
+
+@inline(always)
+@overflow(wrap)
+fn subtract(mut to: [u32; 320], less: [u32; 320]) {
+    for i in 0..SYMBOLS { to[i] -= less[i] }
+}
+
+/// About how many 256ths of a bit each symbol takes in a block where they come up `counts` times. Those that don't come up, a lot.
+@overflow(wrap)
+priv fn lengths_for(counts: [u32; 320]) -> [u32; 320] {
+    let near: u32 = 1
+    let far: u32 = 1
+    for i in 0..FAR { near += counts[i] }
+    for i in FAR..SYMBOLS { far += counts[i] }
+    let all = [0u32; 320]
+    for i in 0..SYMBOLS {
+        let one = log2(if i < FAR { near } else { far }) - log2(counts[i])
+        all[i] = std.num.min(std.num.max(if counts[i] == 0 { 13 * 256 } else { one }, 256), 14 * 256)
+    }
+    all
+}
+
+/// The first byte of the input that is not in what is written.
+fn Blocks.waiting_from(b: Blocks) -> u64 { b.cuts[b.first].to }
+
+/// What it takes to say the lengths of a block: about this, more the more tokens there are, since then the lengths are more exact, and more
+/// for each symbol that has not the length of the one before.
+priv const FOR_A_BLOCK: f32 = 50.0
+priv const FOR_A_CHANGE: f32 = 1.3
+/// If that symbol is one that doesn't come up.
+priv const FOR_A_HOLE: f32 = 4.7
+priv const FOR_THE_SIZE: f32 = 6.7
+
+/// As the logarithm of how many times a symbol comes up, if it doesn't, and as that of what is before the first one.
+priv const NOT_THERE: f32 = -1000.0
+priv const NOTHING_YET: f32 = 1000.0
+/// A float with this added has no parts of a unit left.
+priv const TO_WHOLE: f32 = 12_582_912.0
+
+/// About how many 16ths of a bit take a block with these symbols, without the extra bits, which don't depend on the block.
+@inline(never)
+@overflow(wrap)
+fn cost_of(counts: [u32; 320], more: f32) -> u64 {
+    let skipped = skipped_of(counts)
+    // The logarithm of each count, after what is before it.
+    let logs = [NOTHING_YET; 336]
+    logs[END + 7] = NOT_THERE
+    let (near, near_bits) = sums_of(counts, 0, FAR, skipped, mut logs)
+    let (far, far_bits) = sums_of(counts, FAR, SYMBOLS, 0, mut logs)
+    let sizes = std.simd.u32x8.from_array([near, far, 0, 0, 0, 0, 0, 0])
+    let all = std.simd.f32x8.to_array(log_of(floats_of(sizes)))
+    let bits = near.to_i32().to_f32() * all[0] + far.to_i32().to_f32() * all[1] - near_bits - far_bits
+    logs[FAR + 7] = NOTHING_YET
+    let said = said_for(logs, 0, FAR, skipped, all[0]) + said_for(logs, FAR, SYMBOLS, 0, all[1])
+    ((bits + said + FOR_A_BLOCK + FOR_THE_SIZE * std.f32.sqrt(near.to_i32().to_f32()) + more) * 16.0).to_u64()
+}
+
+/// The bytes that text does not have: those after the ones of ASCII, but for the first eight, that say that there are no more.
+priv const NOT_TEXT: u64 = 136
+
+/// How many symbols from [[NOT_TEXT]] on have nothing to look at: all those of bytes, or none.
+@inline(always)
+@overflow(wrap)
+priv fn skipped_of(counts: [u32; 320]) -> u64 {
+    let any = std.simd.u32x8.splat(0)
+    let i = NOT_TEXT - 8
+    while i < END {
+        any = any | std.simd.u32x8.load_slice(counts, i)
+        i += 8
+    }
+    if (any == std.simd.u32x8.splat(0)).all() { END - NOT_TEXT } else { 0 }
+}
+
+/// The symbols after `i`, eight more, but for the `skipped` ones.
+@inline(always)
+@overflow(wrap)
+priv fn eight_on(i: u64, skipped: u64) -> u64 { i + 8 + if i == NOT_TEXT - 8 { skipped } else { 0 } }
+
+/// Of the symbols from `from` to `to`, but for the `skipped` ones: how many times they come up, and that of each one times its logarithm. Leaves
+/// the logarithms in `logs`, from 8 on.
+@inline(always)
+@overflow(wrap)
+priv fn sums_of(counts: [u32; 320], from: u64, to: u64, skipped: u64, mut logs: [f32; 336]) -> (u32, f32) {
+    let zero = std.simd.u32x8.splat(0)
+    let none = std.simd.f32x8.splat(NOT_THERE)
+    let all = zero
+    let bits = std.simd.f32x8.splat(0.0)
+    let i = from
+    while i < to {
+        let count = std.simd.u32x8.load_slice(counts, i)
+        all = all + count
+        let x = floats_of(count)
+        let log = log_of(x)
+        bits = std.simd.f32x8.fma(log, x, bits)
+        std.simd.f32x8.store_slice(std.simd.f32x8.select(count == zero, none, log), mut logs, i + 8)
+        i = eight_on(i, skipped)
+    }
+    (std.simd.u32x8.reduce_add(all), std.simd.f32x8.reduce_add(bits))
+}
+
+/// About how many bits it takes to say the lengths of the symbols from `from` to `to`, by the logarithms of how many times each one and all of
+/// them come up: where each one has not the length of the one before. There are none among the `skipped` ones.
+@inline(always)
+@overflow(wrap)
+priv fn said_for(logs: [f32; 336], from: u64, to: u64, skipped: u64, all: f32) -> f32 {
+    let whole = std.simd.f32x8.splat(TO_WHOLE - all)
+    let shortest = std.simd.f32x8.splat(TO_WHOLE - 1.0)
+    let hole = std.simd.f32x8.splat(TO_WHOLE - 500.0)
+    let zero = std.simd.f32x8.splat(0.0)
+    let bits = zero
+    let i = from
+    while i < to {
+        let own = std.simd.f32x8.min(std.simd.f32x8.load_slice(logs, i + 8) + whole, shortest)
+        let before = std.simd.f32x8.load_slice(logs, i + 7) + whole
+        // Nothing is over the shortest one, but what is before the first one: that is not as any other.
+        before = std.simd.f32x8.select(before > std.simd.f32x8.splat(TO_WHOLE + 500.0), before, std.simd.f32x8.min(before, shortest))
+        let more = std.simd.f32x8.select(own < hole, std.simd.f32x8.splat(FOR_A_HOLE), std.simd.f32x8.splat(FOR_A_CHANGE))
+        bits = bits + std.simd.f32x8.select(own == before, zero, more)
+        i = eight_on(i, skipped)
+    }
+    std.simd.f32x8.reduce_add(bits)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn floats_of(count: simd<u32, 8>) -> simd<f32, 8> {
+    let xs = std.simd.u32x8.to_array(count)
+    std.simd.f32x8.from_array([
+        xs[0].to_i32().to_f32(), xs[1].to_i32().to_f32(), xs[2].to_i32().to_f32(), xs[3].to_i32().to_f32(),
+        xs[4].to_i32().to_f32(), xs[5].to_i32().to_f32(), xs[6].to_i32().to_f32(), xs[7].to_i32().to_f32(),
+    ])
+}
+
+/// The logarithm of each count in base 2, or something that is not one if it is 0. They have an error of 0.0001 at most: with more, that of a
+/// large block is as much as what two small ones save. And all of them are 2.52 more than what they should, which doesn't matter: where
+/// they are taken from others, the counts of both add up to the same.
+@inline(always)
+@overflow(wrap)
+priv fn log_of(x: simd<f32, 8>) -> simd<f32, 8> {
+    let bytes = [0u8; 32]
+    std.simd.f32x8.store(x, mut bytes, 0)
+    let bits = std.simd.u32x8.load(bytes, 0)
+    // The exponent under that of 2^23 is a float that has as many units.
+    std.simd.u32x8.store(bits >> std.simd.u32x8.splat(23) | std.simd.u32x8.splat(0x4b00_0000), mut bytes, 0)
+    let whole = std.simd.f32x8.load(bytes, 0) - std.simd.f32x8.splat(8_388_735.0)
+    std.simd.u32x8.store(bits & std.simd.u32x8.splat(0x7f_ffff) | std.simd.u32x8.splat(0x3f80_0000), mut bytes, 0)
+    let part = std.simd.f32x8.load(bytes, 0)
+    let log = std.simd.f32x8.fma(std.simd.f32x8.splat(-0.082_130_21), part, std.simd.f32x8.splat(0.649_708_8))
+    log = std.simd.f32x8.fma(log, part, std.simd.f32x8.splat(-2.134_128_5))
+    log = std.simd.f32x8.fma(log, part, std.simd.f32x8.splat(4.086_377))
+    std.simd.f32x8.fma(log, part, whole)
+}
+
+/// Adds to `sum` each count times its logarithm, or 0 if it is 0.
+@inline(always)
+@overflow(wrap)
+priv fn times_log(count: simd<u32, 8>, sum: simd<f32, 8>) -> simd<f32, 8> {
+    let x = floats_of(count)
+    std.simd.f32x8.fma(log_of(x), x, sum)
+}
+
+/// log2, in 256ths, of a number below 2^24. That of 0 is 0.
+@inline(always)
+@overflow(wrap)
+fn log2(x: u32) -> u32 {
+    // In a float, the exponent is the whole part, and the rest is near a line.
+    let line = (std.f32.to_bits((x | 1).to_i32().to_f32()) >> 15) - (127 << 8)
+    let part = line & 255
+    line + (part * (256 - part) * 88 >> 16)
+}

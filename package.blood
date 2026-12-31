@@ -1,0 +1,16 @@
+/// gzip (RFC 1952), zlib (RFC 1950) and deflate (RFC 1951) in pure Blood, to compress and to decompress: no FFI and no
+/// capabilities. It is not bzip2.
+Package {
+    name: "bzip"
+    version: "0.0.0"
+    // There is no `caps` because whoever installs this decides: nothing, or `.Scheduler` to use several threads. With `caps: []` nobody
+    // could use them, and with `.Scheduler` here everybody would have to give it. tools/install-check tries both.
+    // Only the tests start threads by themselves: the library takes those that it is given.
+    test_caps: [.Scheduler]
+    // apm_modules/ is where apm downloads the Blood skill, which has examples in Blood.
+    // `unloaded` cannot name it: that refuses a folder that is not there.
+    batches: [
+        Batch { name: "bzip", include: ["*.blood"], exclude: ["*_tests.blood", "apm_modules/*"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["*_tests.blood"], exclude: ["apm_modules/*"] }
+    ]
+}

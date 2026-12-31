@@ -1,0 +1,53 @@
+/// The input with room on both sides, for the loops to read before its start and after its end without looking.
+namespace bzip.deflate
+
+/// How much of the input goes through each step at a time.
+const PART: u64 = 8192
+/// What a part has before it, and after it.
+const BEFORE: u64 = WINDOW + 128
+const AFTER: u64 = 384
+/// All together: what the loops are given. The part starts at [[BEFORE]].
+const AROUND: u64 = BEFORE + PART + AFTER
+
+/// The most places that a loop goes over at a time.
+priv const WHOLE: u64 = 512
+
+/// A copy of the start of the input, or of its end, with zeros around.
+struct Window {
+    /// [[BEFORE]] zeros, and then the copy.
+    room: Vec<u8>
+    /// How much of the start is copied.
+    copied: u64
+}
+
+fn Window.new() -> Window { Window { room: [], copied: 0 } }
+
+/// Whether the part at `at` has enough on both sides already.
+@inline(always)
+@overflow(wrap)
+fn is_inside(data: [u8], at: u64) -> bool { at >= BEFORE && at + PART + AFTER <= data.len() }
+
+/// Copies what the part at `at` needs. Returns where in the room its [[AROUND]] bytes start.
+@inline(never)
+@overflow(wrap)
+fn Window.load(mut w: Window, data: [u8], at: u64) -> u64 {
+    let end = std.num.min(data.len(), at + PART + AFTER)
+    // The loops go on up to a whole [[WHOLE]], if the input ends before.
+    let size = BEFORE + std.num.min((end + WHOLE - 1) / WHOLE * WHOLE, at + PART) + AFTER
+    if at <= BEFORE {
+        // Of the start, only what isn't there yet.
+        if w.room.len() < BEFORE + at + PART + AFTER { w.room.resize_u8(BEFORE + at + PART + AFTER, 0) }
+        if end > w.copied {
+            let _ = std.slice.copy_from(mut w.room[BEFORE + w.copied..BEFORE + end], data[w.copied..end])
+            w.copied = end
+        }
+        std.slice.fill(mut w.room[BEFORE + end..std.num.max(size, BEFORE + end)], 0)
+        return at
+    }
+    let from = at - BEFORE
+    if w.room.len() < BEFORE + AROUND { w.room.resize_u8(BEFORE + AROUND, 0) }
+    let _ = std.slice.copy_from(mut w.room[BEFORE..BEFORE + end - from], data[from..end])
+    std.slice.fill(mut w.room[BEFORE + end - from..BEFORE + AROUND], 0)
+    w.copied = 0
+    BEFORE
+}

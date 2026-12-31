@@ -1,0 +1,316 @@
+/// From a copy to the next one, once it is known for every place where the same bytes were last.
+///
+/// Four walks at once go over four pieces of the part: a walk alone would be all the time waiting for where the last copy ends. The
+/// tokens of each piece are put one after another at the end.
+namespace bzip.deflate
+
+/// How much of a part has a piece, and how many there are.
+priv const PIECE: u64 = 512
+priv const PIECES: u64 = PART / PIECE
+/// The room for the tokens of a piece, and for all. What is written after the last one can be of eight more.
+priv const PIECE_ROOM: u64 = 1024
+priv const ROOM: u64 = PIECES * PIECE_ROOM
+priv const WALKED: u64 = ROOM + 8
+/// The bytes of the marks, with room to look at eight at a time.
+const MARKS: u64 = PART / 8 + 16
+
+/// What the walks need, and what they leave.
+struct Walks {
+    /// For each place of the part, a bit: whether there is a copy.
+    marks: Vec<u8>
+    /// The tokens of each piece, how many there are, and where in the part they end.
+    walked: Vec<u32>
+    counts: [u64; 16]
+    ends: [u64; 16]
+    /// How much of the part a piece has.
+    piece: u64
+}
+
+fn Walks.new() -> Walks { Walks { marks: [], walked: [], counts: [0; 16], ends: [0; 16], piece: PIECE } }
+
+/// How much of a part of `size` bytes a piece has: a small one also has a piece for each walk.
+priv fn piece_for(size: u64) -> u64 { std.num.clamp((size + 31) / 32 * 8, 32, PIECE) }
+
+/// Makes room for them, if there is none.
+fn Walks.restart(mut w: Walks) {
+    if w.marks.is_empty() {
+        w.marks = Vec.filled(MARKS, 0)
+        w.walked = Vec.filled(WALKED, 0)
+    }
+}
+
+/// Goes over a part of `size` bytes, which has `at` bytes before it, with the distance of the last copy of each place, minus 1. If it
+/// `is_sparse`, they are those that [[find_sparse]] leaves.
+fn Walks.go(mut w: Walks, around: [u8], at: u64, size: u64, is_sparse: bool, backs: [u32]) {
+    let marks = w.marks.view_of_mut()
+    let walked = w.walked.view_of_mut()
+    w.piece = piece_for(size)
+    if !is_sparse {
+        walk<Greedy, No>(around, at, size, w.piece, backs, mut marks, mut walked, mut w.counts, mut w.ends)
+    } else if at < WINDOW {
+        walk<Sparse, Yes>(around, at, size, w.piece, backs, mut marks, mut walked, mut w.counts, mut w.ends)
+    } else {
+        walk<Sparse, No>(around, at, size, w.piece, backs, mut marks, mut walked, mut w.counts, mut w.ends)
+    }
+}
+
+/// The same with the last copy of each place, to choose among those of eight or of four.
+fn Walks.go_picking(mut w: Walks, around: [u8], at: u64, size: u64, has_many: bool, nears: [u8]) {
+    let marks = w.marks.view_of_mut()
+    let walked = w.walked.view_of_mut()
+    w.piece = piece_for(size)
+    if has_many {
+        walk_picking<OfEight>(around, at, size, w.piece, nears, mut marks, mut walked, mut w.counts, mut w.ends)
+    } else {
+        walk_picking<OfFour>(around, at, size, w.piece, nears, mut marks, mut walked, mut w.counts, mut w.ends)
+    }
+}
+
+/// One of the walks: where it is, where its piece ends, and where it writes the next token.
+@derive(Copy)
+struct Walk {
+    at: u64
+    end: u64
+    made: u64
+    piece: u64
+}
+
+@inline(always)
+@overflow(wrap)
+fn Walk.to(piece: u64, bytes: u64, size: u64) -> Walk {
+    Walk { at: piece * bytes, end: std.num.min((piece + 1) * bytes, size), made: piece * PIECE_ROOM, piece }
+}
+
+/// Makes the tokens of each piece, from its start on: from where a copy ends, up to the next one that there is. It is `IsFirst` where a copy
+/// could have its source before the start of the input.
+@inline(never)
+@overflow(wrap)
+priv fn walk<How: Going, IsFirst: Flag>(
+    around: [u8], at: u64, size: u64, piece: u64, backs: [u32], mut marks: [u8], mut walked: [u32], mut counts: [u64; 16], mut ends: [u64; 16],
+) {
+    if around.len() < AROUND || backs.len() < PART || marks.len() < MARKS || walked.len() < WALKED { return }
+    // Anywhere else, all that is in the window is there.
+    let start = if IsFirst.is_on() { at } else { WINDOW }
+    let pieces = std.num.min((size + piece - 1) / piece, PIECES)
+    let next: u64 = 4
+    let a = Walk.to(0, piece, size)
+    let b = Walk.to(1, piece, size)
+    let c = Walk.to(2, piece, size)
+    let d = Walk.to(3, piece, size)
+    if pieces >= 4 {
+        loop {
+            How.step(mut a, around[0..AROUND], start, backs[0..PART], mut marks[0..MARKS], mut walked[0..WALKED])
+            if a.at >= a.end && !a.is_moved(mut next, pieces, piece, size, mut counts, mut ends) { break }
+            How.step(mut b, around[0..AROUND], start, backs[0..PART], mut marks[0..MARKS], mut walked[0..WALKED])
+            if b.at >= b.end && !b.is_moved(mut next, pieces, piece, size, mut counts, mut ends) { break }
+            How.step(mut c, around[0..AROUND], start, backs[0..PART], mut marks[0..MARKS], mut walked[0..WALKED])
+            if c.at >= c.end && !c.is_moved(mut next, pieces, piece, size, mut counts, mut ends) { break }
+            How.step(mut d, around[0..AROUND], start, backs[0..PART], mut marks[0..MARKS], mut walked[0..WALKED])
+            if d.at >= d.end && !d.is_moved(mut next, pieces, piece, size, mut counts, mut ends) { break }
+        }
+    }
+    for w in [a, b, c, d] {
+        if w.piece >= pieces { continue }
+        let w = w
+        while w.at < w.end { How.step(mut w, around[0..AROUND], start, backs[0..PART], mut marks[0..MARKS], mut walked[0..WALKED]) }
+        w.leave(mut counts, mut ends)
+    }
+}
+
+/// Ends the piece.
+@inline(always)
+@overflow(wrap)
+fn Walk.leave(w: Walk, mut counts: [u64; 16], mut ends: [u64; 16]) {
+    counts[w.piece & 15] = w.made - w.piece * PIECE_ROOM
+    ends[w.piece & 15] = w.at
+}
+
+/// Ends the piece, and goes to the next one that nobody has. If there is none, false.
+@inline(always)
+@overflow(wrap)
+fn Walk.is_moved(mut w: Walk, mut next: u64, pieces: u64, bytes: u64, size: u64, mut counts: [u64; 16], mut ends: [u64; 16]) -> bool {
+    w.leave(mut counts, mut ends)
+    if next >= pieces { return false }
+    w = Walk.to(next, bytes, size)
+    next += 1
+    true
+}
+
+/// How a walk goes on.
+priv trait Going {
+    /// Goes to the end of the next copy, or to that of the piece.
+    fn step(mut w: Walk, around: [u8], start: u64, backs: [u32], mut marks: [u8], mut walked: [u32])
+}
+
+/// With what [[find_marked]] leaves.
+@derive(Copy)
+priv struct Greedy {}
+
+impl Going for Greedy {
+    @inline(always)
+    @overflow(wrap)
+    fn step(mut w: Walk, around: [u8], start: u64, backs: [u32], mut marks: [u8], mut walked: [u32]) {
+        let at = w.at & (PART - 1)
+        let bits = std.bytes.load_u64_le(marks, at >> 3) >> (at & 7)
+        let place = at + bits.trailing_zeros()
+        // After the end of the part, whatever.
+        let from = BEFORE + (place & (PART - 1))
+        let back = backs[place & (PART - 1)] & 32767
+        let same = (std.simd.u8x32.load(around, from) == std.simd.u8x32.load(around, from - 1 - back.to_u64())).bitmask()
+        let length = (~same).trailing_zeros()
+        if length - 3 > 28 || place >= w.end || bits == 0 {
+            // Rare: the end, no copy near, a hash that says what isn't, or a copy that goes on.
+            if place >= w.end || bits == 0 {
+                // Without a copy in the next 57 places, some literals.
+                let end = std.num.min(w.end, at + 56)
+                w.made = spell_bytes(around, at, end - at, mut walked, w.made)
+                w.at = end
+                return
+            }
+            if length < 3 {
+                marks[place >> 3] = marks[place >> 3] & ~(1u64 << (place & 7)).to_u8()
+                return
+            }
+            length = same_bytes(around, from, back.to_u64() + 1, 32).to_u32()
+        }
+        let made = spell_bytes(around, at, place - at, mut walked, w.made)
+        walked[made & (ROOM - 1)] = copy_token(length, back)
+        w.made = made + 1
+        w.at = place + length.to_u64()
+    }
+}
+
+/// With what [[find_sparse]] leaves. A copy can start some bytes before the place where it was found.
+@derive(Copy)
+priv struct Sparse {}
+
+impl Going for Sparse {
+    @inline(always)
+    @overflow(wrap)
+    fn step(mut w: Walk, around: [u8], start: u64, backs: [u32], mut marks: [u8], mut walked: [u32]) {
+        let at = w.at & (PART - 1)
+        let first = at + 1 >> 1
+        let bits = std.bytes.load_u64_le(marks, first >> 3) >> (first & 7)
+        let pair = first + bits.trailing_zeros()
+        let place = sparse_place(pair)
+        let from = BEFORE + (place & (PART - 1))
+        let back = backs[pair & (PART - 1)] & 32767
+        let same = (std.simd.u8x32.load(around, from) == std.simd.u8x32.load(around, from - 1 - back.to_u64())).bitmask()
+        let length = (~same).trailing_zeros()
+        if length - 3 > 28 || place >= w.end || bits == 0 {
+            if place >= w.end || bits == 0 {
+                // Without a copy in the next 57 pairs of places, some literals.
+                let end = std.num.min(w.end, at + 112)
+                w.made = spell_bytes(around, at, end - at, mut walked, w.made)
+                w.at = end
+                return
+            }
+            if length < 3 {
+                marks[pair >> 3] = marks[pair >> 3] & ~(1u64 << (pair & 7)).to_u8()
+                return
+            }
+            length = std.num.min(same_bytes(around, from, back.to_u64() + 1, 32), LONGEST - 4).to_u32()
+        }
+        let other = std.bytes.load_u32_le(around, from - 4) ^ std.bytes.load_u32_le(around, from - 5 - back.to_u64())
+        let more = std.num.min((other.leading_zeros() >> 3).to_u64(), place - at)
+        // There is nothing before the start of the input.
+        if start < WINDOW { more = std.num.min(more, start + place - 1 - back.to_u64()) }
+        let made = spell_bytes(around, at, place - more - at, mut walked, w.made)
+        walked[made & (ROOM - 1)] = copy_token(length + more.to_u32(), back)
+        w.made = made + 1
+        w.at = place + length.to_u64()
+    }
+}
+
+/// Which two of 16 bytes go in each one of eight tokens: at its start and at its end. In the middle, zeros.
+priv const PAIRS: [u8; 32] = [
+    0, 255, 255, 1, 2, 255, 255, 3, 4, 255, 255, 5, 6, 255, 255, 7, 8, 255, 255, 9, 10, 255, 255, 11, 12, 255, 255, 13, 14, 255, 255, 15,
+]
+
+/// Makes the tokens of the `n` literals from the place `at` of the part on.
+@inline(always)
+@overflow(wrap)
+fn spell_bytes(around: [u8], at: u64, n: u64, mut tokens: [u32], made: u64) -> u64 {
+    let pairs = std.simd.u8x32.from_array(PAIRS)
+    let mark = std.simd.u32x8.splat(PAIR)
+    let i: u64 = 0
+    loop {
+        let two = words(std.simd.u8x32.swizzle(twice(std.simd.u8x16.load(around, BEFORE + (at + i & (PART - 1)))), pairs))
+        std.simd.u32x8.store_slice(two | mark, mut tokens, made + i / 2 & (ROOM - 1))
+        i += 16
+        if i >= n { break }
+    }
+    // The last one if they are odd. If not, what is written is after them.
+    let odd = n & 1
+    tokens[made + n / 2 & (ROOM - 1)] = around[BEFORE + (at + n - odd & (PART - 1))].to_u32()
+    made + n / 2 + odd
+}
+
+/// Whether both are copies from the same distance.
+@inline(always)
+priv fn is_same_way(token: u32, other: u32) -> bool { token & PAIR == 0 && token & 511 >= 256 && (token ^ other) >> 9 == 0 }
+
+/// Puts together the tokens of the pieces, from the place `done` on, up to `left` or a bit more. Returns the place that they get to,
+/// and where in `tokens` they end.
+@inline(never)
+@overflow(wrap)
+fn Walks.join(w: Walks, around: [u8], size: u64, left: u64, done: u64, mut tokens: [u32], start: u64) -> (u64, u64) {
+    let end = done
+    let made = start
+    for piece in 0..std.num.min((size + w.piece - 1) / w.piece, PIECES) {
+        if end >= left { break }
+        let from = piece * PIECE_ROOM
+        let to = from + w.counts[piece]
+        // What the last copy already has.
+        let place = piece * w.piece
+        while place < end && from < to {
+            let token = w.walked[from]
+            from += 1
+            let length = if token & PAIR != 0 { 2 } else { length_of(token) }
+            place += length
+            if place <= end { continue }
+            let rest = place - end
+            if token & PAIR == 0 && rest >= SHORTEST {
+                // What there is before and after it has the same distance if a copy ended only because it was as long as they can be.
+                if length == LONGEST && made > start && is_same_way(tokens[made - 1], token) {
+                    made -= 1
+                    rest += length_of(tokens[made])
+                }
+                loop {
+                    if rest >= LONGEST + SHORTEST {
+                        tokens[made] = token + (LONGEST - length_of(token)).to_u32()
+                        made += 1
+                        rest -= LONGEST
+                    } else if length == LONGEST && from < to && is_same_way(w.walked[from], token) {
+                        length = length_of(w.walked[from])
+                        from += 1
+                        place += length
+                        rest += length
+                    } else {
+                        break
+                    }
+                }
+                if rest > LONGEST {
+                    tokens[made] = token + (LONGEST - SHORTEST - length_of(token)).to_u32()
+                    made += 1
+                    rest -= LONGEST - SHORTEST
+                }
+                tokens[made] = token + (rest - length_of(token)).to_u32()
+                made += 1
+            } else {
+                for i in 0..rest {
+                    tokens[made] = around[BEFORE + end + i].to_u32()
+                    made += 1
+                }
+            }
+            end = place
+        }
+        if from < to {
+            let n = to - from
+            let _ = std.slice.copy_from(mut tokens[made..made + n], w.walked[from..to])
+            made += n
+        }
+        end = std.num.max(end, w.ends[piece])
+    }
+    (end, made)
+}

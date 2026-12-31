@@ -1,0 +1,29 @@
+/// The program of Blood's own library.
+namespace compare.blood
+
+pub fn main() -> u8 { provide { std.sys.Host } { compare.run_alone<Standard>(std.os.args()) } }
+
+priv struct Standard {
+    level: u8
+    scratch: std.compress.deflate.CompressScratch
+}
+
+impl compare.Library for Standard {
+    fn new(level: str) -> Standard fails { compare.Failed } {
+        // To decompress, any of them will do.
+        let number = if level == compare.OPEN { 1 } else { compare.number(level)?.to_u8() }
+        Standard { level: number, scratch: std.compress.deflate.CompressScratch.new() }
+    }
+
+    @inline(never)
+    fn pack(mut l: Standard, input: [u8], mut out: Vec<u8>) -> u64 fails { compare.Failed } {
+        out.clear()
+        std.compress.gzip.compress_level_with_scratch_into(input, l.level, mut l.scratch, mut out)
+    }
+
+    @inline(never)
+    fn open(mut l: Standard, input: [u8], mut out: Vec<u8>) -> u64 fails { compare.Failed } {
+        out.clear()
+        std.compress.gzip.decompress_into(input, compare.size_inside(input), mut out) catch { e => fail compare.Failed { why: "$e" } }
+    }
+}

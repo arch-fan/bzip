@@ -1,0 +1,383 @@
+namespace bzip.inflate
+
+/// Where the decoder is. Between any two steps it can stop and go on later.
+@derive(Copy)
+struct Place {
+    /// The next bit of the input.
+    bit: u64 = 0
+    /// Where the next byte of the output goes.
+    pos: u64 = 0
+}
+
+/// The next bits, at least 57 while there are 8 bytes more, and those that there are before the end, with zeros after them.
+@inline
+@overflow(wrap)
+priv fn bits_at(input: [u8], bit: u64) -> u64 {
+    let at = bit >> 3
+    if input.len() >= 8 && at <= input.len() - 8 { return std.bytes.load_u64_le(input, at) >> (bit & 7) }
+    let word: u64 = 0
+    for i in at..input.len() { word |= input[i].to_u64() << ((i - at) * 8) }
+    word >> (bit & 7)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn low(word: u64, bits: u64) -> u64 { word & ((1 << bits) - 1) }
+
+/// A copy of any length and from any distance.
+@overflow(wrap)
+priv fn copy(mut dst: [u8], to: u64, far: u64, length: u64) {
+    let end = to + length
+    if far < 1 || far > to || end > dst.len() || end < to { return }
+    let at = to
+    if end + 32 > dst.len() {
+        while at < end { dst[at] = dst[at - far]; at += 1 }
+        return
+    }
+    if far >= 32 {
+        while at < end {
+            std.simd.u8x32.store(std.simd.u8x32.load(dst, at - far), mut dst, at)
+            at += 32
+        }
+        return
+    }
+    if far == 1 {
+        let all = std.simd.u8x32.splat(dst[to - 1])
+        while at < end { std.simd.u8x32.store(all, mut dst, at); at += 32 }
+        return
+    }
+    // What is before is repeated: with each copy there is as much again.
+    let step = far
+    while step < 16 {
+        std.simd.u8x16.store(std.simd.u8x16.load(dst, to - far), mut dst, at)
+        at += step
+        step *= 2
+    }
+    while at < end {
+        std.simd.u8x16.store(std.simd.u8x16.load(dst, at - step), mut dst, at)
+        at += 16
+    }
+}
+
+/// What a step answers.
+@derive(Copy, Eq)
+priv enum Answer {
+    GoOn
+    /// The block has ended.
+    Last
+    /// There are not enough bits, or there is not enough room.
+    NoInput
+    NoRoom
+    Wrong
+}
+
+/// A step of any kind. Nothing changes if it does not say to go on, or that the block has ended.
+@inline(never)
+@overflow(wrap)
+priv fn step(input: [u8], mut dst: [u8], t: Tables, mut p: Place) -> Answer {
+    let left = input.len() * 8 - p.bit
+    let word = bits_at(input, p.bit)
+    let at = low(word, t.bits)
+    let takes = t.table[TAKES + at].to_u64()
+    let length: u64 = 0
+    if takes < LONE {
+        let s = steps_at(t.bits) + at * STEP
+        let (count, size) = (count_of(t.table, s), t.table[s + SIZE].to_u64())
+        let far = if size > count { far_of(t.table, s, word, takes) } else { 0 }
+        if takes <= left && far <= p.pos + AHEAD {
+            if size > dst.len() - p.pos { return .NoRoom }
+            if count > 0 { dst[p.pos] = t.table[s] }
+            if count > 1 { dst[p.pos + 1] = t.table[s + SECOND] }
+            if size > count { copy(mut dst, p.pos + count, far - AHEAD + count, size - count) }
+            p.pos += size
+            p.bit += takes
+            return .GoOn
+        }
+        // One by one: those before the one that is wrong, or not whole, come out.
+        takes = OTHER
+    }
+    if takes < OTHER {
+        let s = steps_at(t.bits) + at * STEP
+        takes -= LONE
+        length = value(t.table, s, word, takes)
+    } else if takes > OTHER {
+        if takes - OTHER > left { return .NoInput }
+        p.bit += takes - OTHER
+        return .Last
+    } else {
+        let .Some((symbol, bits)) = t.literals.find(word) else { return if left < 15 { .NoInput } else { .Wrong } }
+        if bits > left { return .NoInput }
+        if symbol < 256 {
+            if p.pos == dst.len() { return .NoRoom }
+            dst[p.pos] = symbol.to_u8()
+            p.pos += 1
+            p.bit += bits
+            return .GoOn
+        }
+        if symbol == 256 {
+            p.bit += bits
+            return .Last
+        }
+        if symbol > 285 { return .Wrong }
+        takes = bits + LENGTH_EXTRA[symbol - 257].to_u64()
+        length = LENGTH_BASE[symbol - 257].to_u64() + (low(word, takes) >> bits)
+    }
+    let after = bits_at(input, p.bit + takes)
+    let far: u64 = 0
+    let more = t.table[fars_at(t.bits) + low(after, far_bits(t.bits))].to_u64()
+    if more < LONE {
+        far = value(t.table, far_steps_at(t.bits) + low(after, far_bits(t.bits)) * STEP, after, more)
+    } else {
+        let .Some((symbol, bits)) = t.fars.find(after) else { return if left < takes + 15 { .NoInput } else { .Wrong } }
+        if symbol > 29 { return if takes + bits > left { .NoInput } else { .Wrong } }
+        more = bits + FAR_EXTRA[symbol].to_u64()
+        far = FAR_BASE[symbol].to_u64() + (low(after, more) >> bits)
+    }
+    if takes + more > left { return .NoInput }
+    if far > p.pos { return .Wrong }
+    if length > dst.len() - p.pos { return .NoRoom }
+    copy(mut dst, p.pos, far, length)
+    p.pos += length
+    p.bit += takes + more
+    .GoOn
+}
+
+/// The length or the distance that is by itself at `step`, with its extra bits. `takes` is how many it takes in all.
+@inline(always)
+@overflow(wrap)
+priv fn value(table: [u8], step: u64, word: u64, takes: u64) -> u64 {
+    std.bytes.load_u16_le(table, step).to_u64() + (low(word, takes) >> table[step + BEFORE].to_u64())
+}
+
+/// How far the copy of the step at `step` starts before the place that is [[AHEAD]] bytes after its first literal.
+@inline(always)
+@overflow(wrap)
+priv fn far_of(table: [u8], step: u64, word: u64, takes: u64) -> u64 {
+    // Only 6 bits of how much to shift are looked at.
+    std.bytes.load_u16_le(table, table[step + SECOND].to_u64() * 2).to_u64() + (low(word, takes) >> table[step + BEFORE].to_u64())
+}
+
+/// How many literals the step at `step` has.
+@inline(always)
+@overflow(wrap)
+priv fn count_of(table: [u8], step: u64) -> u64 { table[step + BEFORE].to_u64() >> 6 }
+
+/// For each distance up to 32, where the bytes of a copy of 32 come from, which repeat those that there are before: 32 places in the
+/// first 16, and the same in the 16 after them. The places that are not in them have 128.
+priv fn repeats() -> [u8; 2112] {
+    let all = [128u8; 2112]
+    for far in 1..33u64 {
+        for i in 0..32u64 {
+            let from = i % far
+            if from < 16 { all[far * 64 + i] = from.to_u8() } else { all[far * 64 + 32 + i] = (from - 16).to_u8() }
+        }
+    }
+    all
+}
+priv const REPEATS: [u8; 2112] = repeats()
+
+/// The largest multiple of each of those distances up to 32.
+priv fn multiples() -> [u8; 33] {
+    let all = [0u8; 33]
+    for far in 1..33u64 { all[far] = (32 / far * far).to_u8() }
+    all
+}
+priv const MULTIPLES: [u8; 33] = multiples()
+
+/// Copies up to 288 bytes.
+@inline(always)
+@overflow(wrap)
+priv fn long(mut dst: [u8], pos: u32, far: u64, length: u64)
+    requires pos.to_u64() + 320 <= dst.len() && far <= pos.to_u64()
+{
+    let here = pos.to_u64()
+    let from = here - far
+    if far < 32 {
+        // The same 32 bytes again and again, without reading what has just been written, which is slow.
+        let first = std.simd.u8x32.swizzle(bzip.deflate.twice(std.simd.u8x16.load(dst, from)), std.simd.u8x32.load(REPEATS, far * 64))
+        let second = std.simd.u8x32.swizzle(std.simd.u8x32.load(dst, from), std.simd.u8x32.load(REPEATS, far * 64 + 32))
+        let step = MULTIPLES[far].to_u64()
+        std.simd.u8x32.store(first | second, mut dst, here)
+        std.simd.u8x32.store(first | second, mut dst, here + step)
+        let at = step * 2
+        while at < length {
+            std.simd.u8x32.store(first | second, mut dst, here + at)
+            at += step
+        }
+        return
+    }
+    std.simd.u8x32.store(std.simd.u8x32.load(dst, from), mut dst, here)
+    std.simd.u8x32.store(std.simd.u8x32.load(dst, from + 32), mut dst, here + 32)
+    if length > 64 {
+        std.simd.u8x32.store(std.simd.u8x32.load(dst, from + 64), mut dst, here + 64)
+        std.simd.u8x32.store(std.simd.u8x32.load(dst, from + 96), mut dst, here + 96)
+        if length > 128 {
+            std.simd.u8x32.store(std.simd.u8x32.load(dst, from + 128), mut dst, here + 128)
+            std.simd.u8x32.store(std.simd.u8x32.load(dst, from + 160), mut dst, here + 160)
+            std.simd.u8x32.store(std.simd.u8x32.load(dst, from + 192), mut dst, here + 192)
+            std.simd.u8x32.store(std.simd.u8x32.load(dst, from + 224), mut dst, here + 224)
+            std.simd.u8x32.store(std.simd.u8x32.load(dst, from + 256), mut dst, here + 256)
+        }
+    }
+}
+
+/// What two steps can write and what a copy can write over.
+const ROOM: u64 = 800
+/// The same of one step after another one without a long copy.
+priv const SMALL_ROOM: u64 = 64
+
+/// Steps while there is enough of the input and room in the output, and no code is longer than the tables say.
+@inline(never)
+@overflow(wrap)
+priv fn run_with<B: Bits>(input: [u8], mut dst: [u8], table: [u8], mut p: Place) {
+    let bits = B.count()
+    if input.len() < 8 || bits > 12 || table.len() < table_size(bits) || dst.len() > 1 << 31 || dst.len() < ROOM || p.pos > dst.len() { return }
+    let in_end = input.len() - 8
+    let out_end = dst.len() - ROOM
+    // With 32 bits the compiler sees that no position wraps, and checks less.
+    let pos = p.pos.to_u32()
+    let at = p.bit >> 3
+    if at >= in_end { return }
+    let buffer = std.bytes.load_u64_le(input, at) >> (p.bit & 7)
+    let count = 56 - (p.bit & 7)
+    at += 7
+    let i = low(buffer, bits)
+    let take = table[TAKES + i].to_u64()
+    while at <= in_end && pos.to_u64() <= out_end {
+        // At least 56 bits, of which each of the two steps takes at most 25. What is left is nearly always enough to look
+        // for the next one, and these are read while it arrives.
+        let had = count
+        let word = buffer | std.bytes.load_u64_le(input, at) << count
+        at += (63 ^ count) >> 3
+        count |= 56
+        if had < bits {
+            i = low(word, bits)
+            take = table[TAKES + i].to_u64()
+        }
+        buffer = word
+        if take < LONE {
+            // The next lookup goes first: everything waits for it.
+            let next = word >> take
+            let j = low(next, bits)
+            let more = table[TAKES + j].to_u64()
+            let s = steps_at(bits) + i * STEP
+            let here = pos.to_u64()
+            let far = far_of(table, s, word, take)
+            if far > here + AHEAD { break }
+            count -= take
+            std.bytes.store_u16_le_slice(mut dst, here, std.bytes.load_u16_le(table, s))
+            std.simd.u8x32.store(std.simd.u8x32.load(dst, here + AHEAD - far), mut dst[here..here + ROOM], count_of(table, s))
+            pos = (here + table[s + SIZE].to_u64()).to_u32()
+            buffer = next
+            i = j
+            take = more
+            if take >= LONE { continue }
+
+            buffer = next >> take
+            i = low(buffer, bits)
+            more = table[TAKES + i].to_u64()
+            s = steps_at(bits) + j * STEP
+            here = pos.to_u64()
+            far = far_of(table, s, next, take)
+            if far > here + AHEAD { buffer = next; break }
+            count -= take
+            std.bytes.store_u16_le_slice(mut dst, here, std.bytes.load_u16_le(table, s))
+            std.simd.u8x32.store(std.simd.u8x32.load(dst, here + AHEAD - far), mut dst[here..here + SMALL_ROOM], count_of(table, s))
+            pos = (here + table[s + SIZE].to_u64()).to_u32()
+            take = more
+        } else {
+            if take >= OTHER { break }
+            take -= LONE
+            let length = value(table, steps_at(bits) + i * STEP, word, take) & 511
+            word >>= take
+            let j = low(word, far_bits(bits))
+            let more = table[fars_at(bits) + j].to_u64()
+            let far = value(table, far_steps_at(bits) + j * STEP, word, more)
+            if more >= OTHER || far > pos.to_u64() { break }
+            count -= take + more
+            buffer = word >> more
+            long(mut dst[..], pos, far, length)
+            pos = (pos.to_u64() + length).to_u32()
+            i = low(buffer, bits)
+            // The same byte, but read otherwise: if all the ways to go on read it as the others do, the compiler joins them before it makes
+            // 64 bits of it, and each turn waits one cycle more.
+            take = std.bytes.load_u16_le(table, TAKES + i).to_u64() & 255
+        }
+    }
+    p = Place { bit: at * 8 - count, pos: pos.to_u64() }
+}
+
+/// The same one at a time, where that loop cannot go: at the very end of the output.
+@inline(never)
+@overflow(wrap)
+priv fn run_near(input: [u8], mut dst: [u8], table: [u8], mut p: Place, bits: u64) {
+    if input.len() < 8 || bits > 12 || table.len() < table_size(bits) || dst.len() > 1 << 31 || p.pos > dst.len() { return }
+    let in_end = input.len() - 8
+    let pos = p.pos.to_u32()
+    let bit = p.bit
+    while bit >> 3 <= in_end {
+        let word = std.bytes.load_u64_le(input, bit >> 3) >> (bit & 7)
+        let i = low(word, bits)
+        let take = table[TAKES + i].to_u64()
+        let s = steps_at(bits) + i * STEP
+        let here = pos.to_u64()
+        if take >= OTHER || here + AHEAD + 32 > dst.len() { break }
+        if take >= LONE {
+            take -= LONE
+            let length = value(table, s, word, take)
+            word >>= take
+            let j = low(word, far_bits(bits))
+            let more = table[fars_at(bits) + j].to_u64()
+            let far = value(table, far_steps_at(bits) + j * STEP, word, more)
+            if more >= OTHER || far > here || length > dst.len() - here { break }
+            copy(mut dst[..], here, far, length)
+            pos = (here + length).to_u32()
+            bit += take + more
+            continue
+        }
+        let size = table[s + SIZE].to_u64()
+        let to = here + count_of(table, s)
+        let far = far_of(table, s, word, take)
+        std.bytes.store_u16_le_slice(mut dst, here, std.bytes.load_u16_le(table, s))
+        if far > here + AHEAD { break }
+        std.simd.u8x32.store(std.simd.u8x32.load(dst, here + AHEAD - far), mut dst, to)
+        pos = (here + size).to_u32()
+        bit += take
+    }
+    p = Place { bit, pos: pos.to_u64() }
+}
+
+priv const AT_A_TIME: u64 = 32768
+
+/// Decodes a block to its end, or until there is no more input or room.
+priv fn run(input: [u8], mut dst: [u8], mut t: Tables, mut p: Place, mut sum: Sum) -> Need fails { bzip.Error } {
+    loop {
+        // What a copy can reach and what follows it.
+        let start = p.pos.saturating_sub(1 << 15)
+        // Now and then the sum is made, before what it is for goes far.
+        let end = std.num.min(dst.len(), p.pos + AT_A_TIME + ROOM)
+        p.pos -= start
+        t.set_nowhere(if p.pos + AHEAD < NOWHERE { 0 } else { NOWHERE })
+        match t.bits {
+            12 => run_with<Twelve>(input, mut dst[start..end], t.table, mut p)
+            11 => run_with<Eleven>(input, mut dst[start..end], t.table, mut p)
+            10 => run_with<Ten>(input, mut dst[start..end], t.table, mut p)
+            _ => run_with<Nine>(input, mut dst[start..end], t.table, mut p)
+        }
+        if p.pos + ROOM > end - start && end < dst.len() {
+            p.pos += start
+            sum.add(dst, p.pos)
+            continue
+        }
+        // Nearly always it is a code that is not in the tables what there is now.
+        if p.pos + ROOM > end - start || (p.bit >> 3) + 16 > input.len() { run_near(input, mut dst[start..end], t.table, mut p, t.bits) }
+        p.pos += start
+        match step(input, mut dst, t, mut p) {
+            .GoOn => {}
+            .Last => return .Nothing
+            .NoInput => return .Input
+            .NoRoom => return .Room
+            .Wrong => fail bzip.Error.Corrupt
+        }
+    }
+}

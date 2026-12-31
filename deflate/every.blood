@@ -1,0 +1,610 @@
+/// What the densest level looks at: for each place, the nearest copy of every length, from the shortest one to the longest one. And
+/// some others that are farther and no longer, since what a distance takes doesn't always go up with it.
+///
+/// The first ones come from binary trees of the last places, one for each hash of four bytes, in the order of what comes after them.
+/// Each new place goes in as the root, and on its way down to where it belongs it meets the nearest ones that have the most bytes as
+/// it has. That and what follows from it are how libdeflate does it: see LICENSE.libdeflate.
+///
+/// For the way back they are cut in steps, each one with a copy and up to 16 of its lengths, one after another whatever place they are of. So
+/// nothing there depends on how many copies a place has.
+namespace bzip.deflate
+
+/// A step: the longest one of its lengths; the symbol of its distance, from bit 9 on; the distance minus 1, from bit 14 on; and if it
+/// is the last one of its place, the first one on the way back.
+priv const STEP_SYMBOL: u32 = 9
+priv const STEP_BACK: u32 = 14
+priv const STEP_IS_LAST: u32 = 31
+/// How many lengths a step has.
+priv const LENGTHS_OF_STEP: u64 = 16
+/// That of a place without copies: its symbol takes more than anything.
+priv const NO_COPY_STEP: u32 = NO_FAR.to_u32() << STEP_SYMBOL | 18
+
+/// How many places each strand has at least: what is left from more places on than what the longest copy reaches is known from the last time.
+priv const STRAND: u64 = 320
+/// How many of them go at once, each one in a room.
+priv const WORKERS: u64 = 8
+priv const ROOM_OF_WORKER: u64 = 1024
+priv const ROOMS: u64 = 8192
+/// What a room has before what is left from the first place on, for the steps to reach there.
+priv const BEFORE_COSTS: u64 = 16
+
+/// Where the prices of a block have those of the lengths, minus [[SHORTEST]], and those of the distances; first, those of the bytes.
+/// And how many places all of them take, so many as a room has.
+priv const LENGTH_PRICES: u64 = 272
+priv const FAR_PRICES: u64 = 560
+priv const PRICES: u64 = 1024
+
+/// Where in `places` what is known of each one of the window is: the one below it in the tree with less and the one with more, and the
+/// one before with the same hash of three bytes. After that, the last place with each hash of four bytes, and with each one of three.
+priv const CHAIN: u64 = 2 * WINDOW
+priv const ROOTS: u64 = 3 * WINDOW
+/// How many hashes there are at the most, as a power of two.
+priv const HASH_BITS: u64 = 17
+/// How many places with the same three bytes are looked at for the copies that are not the nearest ones of their length.
+priv const NEARBY: u64 = 2
+
+/// How many places go into the tables of [[Every]] before the first of them goes down its tree.
+priv const BATCH: u64 = 64
+
+/// How many places go into the trees before they are emptied, for the numbers of the places not to start again.
+priv const MOST_PLACES: u64 = 1 << 31
+
+struct Every {
+    /// Each place is its number in the input after [[WINDOW]] and one more.
+    places: Vec<u32>
+    bits: u64
+    /// How many places are met at the most on the way down.
+    depth: u64
+    /// What was changed in `places` by those near the end, of which not all that comes after is known: where, and what there was.
+    undone: Vec<(u64, u32)>
+    /// Where in the input the numbers of the places start.
+    start: u64
+    /// How many places of the piece are in the trees, and of how many the steps are known.
+    grown: u64
+    known: u64
+    /// The steps of all the places, and where those of each one start.
+    steps: Vec<u32>
+    firsts: Vec<u32>
+    /// What is left takes from each place on. In each strand, as if from its end on it was [[LEVEL]].
+    costs: Vec<u16>
+    /// The same for the strands where the workers are, with what is after each one.
+    rooms: [u16; 8208]
+    /// What the bytes of those places take.
+    byte_prices: [u16; 8208]
+    /// The prices of the block where each worker is.
+    own_prices: [u16; 8208]
+    /// For each block.
+    prices: Vec<u16>
+}
+
+fn Every.new() -> Every {
+    Every {
+        places: [], bits: 0, depth: 0, undone: [], start: 0, grown: 0, known: 0, steps: [], firsts: [], costs: [], rooms: [0; 8208],
+        byte_prices: [0; 8208], own_prices: [0; 8208], prices: [],
+    }
+}
+
+/// Starts with an input of `size` bytes, meeting `depth` places for each one.
+fn Every.restart(mut e: Every, size: u64, depth: u64) {
+    e.depth = depth
+    e.bits = bits_for(size, HASH_BITS)
+    e.start = 0
+    e.grown = 0
+    e.known = 0
+    e.steps.clear()
+    e.firsts.clear()
+    e.firsts.push(0)
+    e.empty()
+}
+
+/// About how many copies as long as they can be there would be, one after another, from the place `from` of the piece up to `end`.
+fn Every.count_longest(e: Every, from: u64, end: u64) -> u32 {
+    let count: u32 = 0
+    for i in 0..(end - from) / LONGEST {
+        let first = e.firsts[from + i * LONGEST].to_u64()
+        let last = e.firsts[from + i * LONGEST + 1].to_u64()
+        for step in e.steps[first..last] { if step.to_u64() & 511 == LONGEST { count += 1 } }
+    }
+    count
+}
+
+/// Leaves nothing in the trees.
+priv fn Every.empty(mut e: Every) {
+    let size = ROOTS + (2 << e.bits)
+    if e.places.len() < size { e.places = Vec.filled(size, 0) } else { std.slice.fill(mut e.places[ROOTS..size], 0) }
+}
+
+/// Finds the copies of the places of the piece up to `end`. The piece starts at the byte `gone` of the input, it is in `bytes` from
+/// [[FRONT]] on, and `size` bytes of it are known, with zeros after them.
+@overflow(wrap)
+fn Every.find(mut e: Every, bytes: [u8], gone: u64, end: u64, size: u64) {
+    if gone + end - e.start > MOST_PLACES {
+        e.start = gone + e.grown
+        e.empty()
+    }
+    e.undone.clear()
+    let first = e.known
+    let found = [0u32; 1024]
+    let heads = Heads { trees: [0; 64], chains: [0; 64] }
+    let from = e.grown
+    for place in from..end {
+        let own = place - from & BATCH - 1
+        if own == 0 { e.put_in(bytes, gone, place, std.num.min(end - place, BATCH), size, mut heads) }
+        let is_whole = place + LONGEST <= size
+        let is_new = place >= first
+        let some = if is_whole {
+            e.grow<Yes>(bytes, gone, place, size, is_new, heads.trees[own], heads.chains[own], mut found)
+        } else {
+            e.grow<No>(bytes, gone, place, size, is_new, heads.trees[own], heads.chains[own], mut found)
+        }
+        if is_whole { e.grown = place + 1 }
+        if place < first { continue }
+        if some == 0 {
+            found[0] = NO_COPY_STEP
+            some = 1
+        }
+        for i in 0..some - 1 { e.steps.push(found[i & 1023]) }
+        e.steps.push(found[some - 1 & 1023] | 1 << STEP_IS_LAST)
+        e.firsts.push(e.steps.len().to_u32())
+    }
+    // The last ones go in again when what comes after them is known.
+    let left = e.undone.len()
+    while left > 0 {
+        left -= 1
+        let (at, old) = e.undone[left]
+        e.places[at] = old
+    }
+    e.known = end
+    if e.costs.len() < end + STRAND {
+        let known = std.mem.replace(mut e.costs, Vec.filled(end + STRAND, 0))
+        let _ = std.slice.copy_from(mut e.costs[0..known.len()], known)
+    }
+    if end <= first { return }
+    let each = guess_each(e.count_longest(first, end), end - first)
+    for i in first..end + STRAND { e.costs[i] = LEVEL - (i % STRAND).to_u16() * each }
+}
+
+/// Of some places in a row, the last ones that had the same hash of four bytes, whose trees they go into, and the same one of three bytes.
+priv struct Heads {
+    trees: [u32; 64]
+    chains: [u32; 64]
+}
+
+/// Puts `many` places, from `place` on, as the last ones with their hashes, and leaves in `heads` those that were there. The tables are far larger
+/// than what is near the processor, and one place after another would wait for them each time: so many at once wait together.
+@inline(never)
+@overflow(wrap)
+priv fn Every.put_in(mut e: Every, bytes: [u8], gone: u64, place: u64, many: u64, size: u64, mut heads: Heads) {
+    let up = 32 - e.bits.to_u32()
+    for i in 0..many {
+        let is_known = place + i + LONGEST <= size
+        let word = std.bytes.load_u32_le(bytes, FRONT + place + i)
+        let now = (gone + place + i - e.start + WINDOW + 1).to_u32()
+        let root = ROOTS + (word * TIMES >> up).to_u64()
+        let last = ROOTS + (1 << e.bits) + ((word << 8) * TIMES >> up).to_u64()
+        heads.trees[i & BATCH - 1] = e.places[root]
+        heads.chains[i & BATCH - 1] = e.places[last]
+        e.set(root, now, is_known)
+        e.set(last, now, is_known)
+    }
+}
+
+/// Puts a place in the trees and, if it `is_new`, leaves its steps in `found`. Returns how many. Unless all that comes after it `IsKnown`, it
+/// goes in only for now. The last places before it are `first`, with the same hash of four bytes, and `other`, with that of three.
+@inline(never)
+@overflow(wrap)
+priv fn Every.grow<IsKnown: Flag>(
+    mut e: Every, bytes: [u8], gone: u64, place: u64, size: u64, is_new: bool, first: u32, other: u32, mut found: [u32; 1024],
+) -> u64 {
+    let is_known = IsKnown.is_on()
+    let at = FRONT + place
+    let now = (gone + place - e.start + WINDOW + 1).to_u32()
+    let most = std.num.min(size - place, LONGEST)
+    e.set(CHAIN + (now.to_u64() & (WINDOW - 1)), other, is_known)
+    let (some, best) = if is_new { e.look_nearby(bytes, at, now, other, most, mut found) } else { (0u64, LONGEST) }
+    go_down(mut e.places[0..2 * WINDOW], mut e.undone, bytes, at, now, first, e.depth, most, some, best, is_known, mut found)
+}
+
+/// Goes down from the root, the place `other`, putting what it meets under the new place `now`, that is in `bytes` at `at`. Adds the
+/// steps of the copies longer than `best`, of `most` bytes at the most, to the `some` ones that are in `found`. Returns how many there
+/// are then.
+@inline(always)
+@overflow(wrap)
+priv fn go_down(
+    mut nodes: [u32], mut undone: Vec<(u64, u32)>, bytes: [u8], at: u64, now: u32, other: u32, depth: u64, most: u64, some: u64, best: u64,
+    is_known: bool, mut found: [u32; 1024],
+) -> u64 {
+    let (next, count, longest) = (other, some, best)
+    // Where the next one with less goes, and the next one with more, and how many bytes the last one of each has as this place has.
+    let less = 2 * (now.to_u64() & (WINDOW - 1))
+    let more = less + 1
+    let (less_length, more_length) = (0u64, 0u64)
+    let length: u64 = 0
+    let (last_less, last_more) = (0u32, 0u32)
+    for _ in 0..depth {
+        let far = now - next
+        if far >= WINDOW.to_u32() { break }
+        let from = at - far.to_u64()
+        let own = 2 * (next.to_u64() & (WINDOW - 1))
+        let (its_less, its_more) = (nodes[own], nodes[own + 1])
+        let own_word = std.bytes.load_u64_le(bytes, at + length)
+        let its_word = std.bytes.load_u64_le(bytes, from + length)
+        if own_word != its_word {
+            length += (own_word ^ its_word).trailing_zeros() >> 3
+        } else {
+            length = same_bytes(bytes, at, far.to_u64(), length + 8)
+            own_word = std.bytes.load_u64_le(bytes, at + length)
+            its_word = std.bytes.load_u64_le(bytes, from + length)
+        }
+        let real = std.num.min(length, most)
+        if real > longest {
+            found[count & 1023] = step_of(real, far)
+            count += 1
+            // The other end of what it adds.
+            if real - longest > LENGTHS_OF_STEP {
+                found[count & 1023] = step_of(std.num.min(longest, real - 2 * LENGTHS_OF_STEP) + LENGTHS_OF_STEP, far)
+                count += 1
+            }
+            longest = real
+        }
+        if length >= LONGEST {
+            // The new one takes its place.
+            last_less = its_less
+            last_more = its_more
+            break
+        }
+        // Which one goes first can't be guessed, so nothing jumps by it.
+        let is_less = its_word.swap_bytes() < own_word.swap_bytes()
+        let to = if is_less { less } else { more }
+        if !is_known { undone.push((to, nodes[to & (2 * WINDOW - 1)])) }
+        nodes[to & (2 * WINDOW - 1)] = next
+        less = if is_less { own + 1 } else { less }
+        more = if is_less { more } else { own }
+        less_length = if is_less { length } else { less_length }
+        more_length = if is_less { more_length } else { length }
+        next = if is_less { its_more } else { its_less }
+        length = std.num.min(less_length, more_length)
+    }
+    if !is_known {
+        undone.push((less, nodes[less & (2 * WINDOW - 1)]))
+        undone.push((more, nodes[more & (2 * WINDOW - 1)]))
+    }
+    nodes[less & (2 * WINDOW - 1)] = last_less
+    nodes[more & (2 * WINDOW - 1)] = last_more
+    count
+}
+
+/// Leaves in `found` the steps of the copies of the nearest places with the same three bytes, the first of which is `last`, but for those of four
+/// bytes or more that are the nearest ones of their length. Returns how many, and 3 if there is one of three bytes that is, or 2.
+@inline(always)
+@overflow(wrap)
+priv fn Every.look_nearby(e: Every, bytes: [u8], at: u64, now: u32, last: u32, most: u64, mut found: [u32; 1024]) -> (u64, u64) {
+    let word = std.bytes.load_u32_le(bytes, at)
+    let other = last
+    let (some, nearest) = (0u64, SHORTEST - 1)
+    if most < SHORTEST { return (some, nearest) }
+    // The longest one of all, and of those whose distance has the same symbol as the last one.
+    let (best, best_of_symbol) = (SHORTEST - 1, SHORTEST - 1)
+    let last_symbol: u32 = 0
+    for _ in 0..NEARBY {
+        let far = now - other
+        if far >= WINDOW.to_u32() { break }
+        if (std.bytes.load_u32_le(bytes, at - far.to_u64()) ^ word) << 8 == 0 {
+            let length = std.num.min(same_bytes(bytes, at, far.to_u64(), SHORTEST), most)
+            let step = step_of(length, far)
+            let symbol = step >> STEP_SYMBOL & 31
+            if symbol != last_symbol { best_of_symbol = SHORTEST - 1 }
+            last_symbol = symbol
+            if length > best {
+                if length == SHORTEST {
+                    found[some & 1023] = step
+                    some += 1
+                    nearest = SHORTEST
+                }
+                best = length
+            } else if length > best_of_symbol {
+                found[some & 1023] = step
+                some += 1
+            }
+            best_of_symbol = std.num.max(best_of_symbol, length)
+        }
+        other = e.places[CHAIN + (other.to_u64() & (WINDOW - 1))]
+    }
+    (some, nearest)
+}
+
+@inline(always)
+priv fn Every.set(mut e: Every, at: u64, node: u32, is_known: bool) {
+    if !is_known { e.undone.push((at, e.places[at])) }
+    e.places[at] = node
+}
+
+/// The step of the lengths up to `length` of a copy that is `far` bytes before.
+@inline(always)
+@overflow(wrap)
+priv fn step_of(length: u64, far: u32) -> u32 {
+    // The token has the symbol after the byte 24, plus one.
+    let symbol = (copy_token(0, far - 1) >> 24) - 1
+    length.to_u32() | symbol << STEP_SYMBOL | far - 1 << STEP_BACK
+}
+
+/// Sets what each thing takes in each one of the blocks.
+@overflow(wrap)
+priv fn Every.set_prices(mut e: Every, blocks: [Block]) {
+    if e.prices.len() < blocks.len() * PRICES { e.prices = Vec.filled(blocks.len() * PRICES, 0) }
+    for i in 0..blocks.len() {
+        let own = i * PRICES
+        for k in 0..256u64 { e.prices[own + k] = blocks[i].prices.bytes[k].to_u16() }
+        // Those that there can't be.
+        for k in 256..PRICES { e.prices[own + k] = 0xffff }
+        for k in SHORTEST..LONGEST + 1 { e.prices[own + LENGTH_PRICES + k] = blocks[i].prices.lengths[k].to_u16() }
+        for k in 0..30u64 { e.prices[own + FAR_PRICES + k] = blocks[i].prices.fars[k].to_u16() }
+    }
+}
+
+/// How many strands `size` places have: the last one has what is left over too.
+priv fn strands_of(size: u64) -> u64 { std.num.max(size / STRAND, 1) }
+
+/// The strand of a place.
+priv fn strand_of(place: u64, size: u64) -> u64 { std.num.min(place / STRAND, strands_of(size) - 1) }
+
+/// Where the strand after that one starts, or the end.
+@overflow(wrap)
+priv fn end_of(strand: u64, size: u64) -> u64 { if strand + 1 >= strands_of(size) { size } else { (strand + 1) * STRAND } }
+
+/// Puts in a room, after the places of the strand, what is left from the next ones on: all of them the same less, for the first one to be
+/// [[LEVEL]].
+@overflow(wrap)
+priv fn Every.take_after(mut e: Every, room: u64, strand: u64, size: u64) {
+    let from = end_of(strand, size)
+    let to = room + BEFORE_COSTS + from - strand * STRAND
+    let more = all16(LEVEL - e.costs[from])
+    let i: u64 = 0
+    while i < STRAND {
+        std.simd.u16x16.store_slice(std.simd.u16x16.load_slice(e.costs, from + i) + more, mut e.rooms, to + i)
+        i += 16
+    }
+}
+
+/// One that goes back over some strands, one after another.
+@derive(Copy)
+priv struct Worker {
+    /// Where its room is: as many rooms on as there are workers before it.
+    room: u64
+    /// The strand where it is, the last one that it does, and the block.
+    strand: u64
+    last: u64
+    block: u64
+    /// Where in the room its place is.
+    at: u64
+    /// The step after the next one, and how many are left with the prices of that block.
+    step: u64
+    left: u64
+}
+
+/// Sets what is left takes from each place on, from the strand of `from` up to `size`, where nothing is left if it `is_end`.
+@overflow(wrap)
+priv fn Every.go_back(mut e: Every, bytes: [u8], blocks: [Block], from: u64, size: u64, is_end: bool) {
+    e.set_prices(blocks)
+    if is_end { e.costs[size] = LEVEL }
+    let first = strand_of(from, size)
+    let strands = strands_of(size) - first
+    let live = std.num.min(strands, WORKERS)
+    let workers = [Worker { room: 0, strand: 0, last: 0, block: blocks.len() - 1, at: 0, step: 0, left: 0 }; 8]
+    for k in 0..live {
+        workers[k].room = k * ROOM_OF_WORKER
+        workers[k].strand = first + strands * (k + 1) / live - 1
+        workers[k].last = first + strands * k / live
+        e.set_strand(bytes, blocks, size, mut workers[k])
+    }
+    while live > 0 {
+        let n = workers[0].left
+        for k in 1..live { n = std.num.min(n, workers[k].left) }
+        e.go_on(live, n, mut workers)
+        let k: u64 = 0
+        while k < live {
+            if workers[k].left > 0 {
+                k += 1
+                continue
+            }
+            let start = workers[k].strand * STRAND
+            if workers[k].at > workers[k].room + BEFORE_COSTS {
+                workers[k].block -= 1
+                e.set_run(bytes, blocks, workers[k].at - workers[k].room - BEFORE_COSTS + start, mut workers[k])
+                continue
+            }
+            let many = end_of(workers[k].strand, size) - start
+            let own = workers[k].room + BEFORE_COSTS
+            let _ = std.slice.copy_from(mut e.costs[start..start + many], e.rooms[own..own + many])
+            if workers[k].strand > workers[k].last {
+                workers[k].strand -= 1
+                e.set_strand(bytes, blocks, size, mut workers[k])
+            } else {
+                live -= 1
+                workers[k] = e.moved(workers[live], k * ROOM_OF_WORKER)
+            }
+        }
+    }
+}
+
+/// Leaves in the room `to` what a worker has in its own. Returns it as it goes on from there.
+@overflow(wrap)
+priv fn Every.moved(mut e: Every, w: Worker, to: u64) -> Worker {
+    if w.room != to {
+        let i: u64 = 0
+        while i < ROOM_OF_WORKER {
+            std.simd.u16x16.store_slice(std.simd.u16x16.load_slice(e.rooms, w.room + i), mut e.rooms, to + i)
+            std.simd.u16x16.store_slice(std.simd.u16x16.load_slice(e.byte_prices, w.room + i), mut e.byte_prices, to + i)
+            std.simd.u16x16.store_slice(std.simd.u16x16.load_slice(e.own_prices, w.room + i), mut e.own_prices, to + i)
+            i += 16
+        }
+    }
+    Worker { room: to, at: w.at - w.room + to, ..w }
+}
+
+/// Starts with the strand of a worker.
+@overflow(wrap)
+priv fn Every.set_strand(mut e: Every, bytes: [u8], blocks: [Block], size: u64, mut w: Worker) {
+    let start = w.strand * STRAND
+    let end = end_of(w.strand, size)
+    while blocks[w.block].from >= end { w.block -= 1 }
+    w.at = w.room + BEFORE_COSTS + end - start
+    std.slice.fill(mut e.rooms[w.room..w.at], 0xffff)
+    e.take_after(w.room, w.strand, size)
+    e.set_run(bytes, blocks, end, mut w)
+}
+
+/// Sets up to where a worker that is at `place` goes with the prices of its block.
+@overflow(wrap)
+priv fn Every.set_run(mut e: Every, bytes: [u8], blocks: [Block], place: u64, mut w: Worker) {
+    let start = w.strand * STRAND
+    let to = if w.block == 0 { start } else { std.num.max(start, blocks[w.block].from) }
+    w.step = e.firsts[place].to_u64()
+    w.left = w.step - e.firsts[to].to_u64()
+    let _ = std.slice.copy_from(mut e.own_prices[w.room..w.room + PRICES], e.prices[w.block * PRICES..(w.block + 1) * PRICES])
+    let before = w.room + BEFORE_COSTS - start
+    for i in to..place { e.byte_prices[before + i & ROOMS - 1] = e.own_prices[w.room + bytes[FRONT + i].to_u64() & ROOMS - 1] }
+}
+
+/// The next `n` steps of each one of the first `live` workers.
+@inline(never)
+@overflow(wrap)
+priv fn Every.go_on(mut e: Every, live: u64, n: u64, mut workers: [Worker; 8]) {
+    let steps = e.steps.view_of()
+    let (at, next) = ([0u64; 8], [0u64; 8])
+    for k in 0..live {
+        at[k & 7] = workers[k].at
+        next[k & 7] = workers[k].step - 1
+        workers[k].left -= n
+        workers[k].step -= n
+    }
+    // Most times all of them are there, and then the compiler knows how many they are.
+    if live == WORKERS {
+        for i in 0..n {
+            for k in 0..WORKERS { at[k] = e.go_by(steps[next[k] - i], k, at[k]) }
+        }
+    } else {
+        for i in 0..n {
+            for k in 0..live { at[k & 7] = e.go_by(steps[next[k & 7] - i], k & 7, at[k & 7]) }
+        }
+    }
+    for k in 0..live { workers[k].at = at[k & 7] }
+}
+
+/// The next step of a worker, whose last place is `last`. Returns the place where it is.
+@inline(always)
+@overflow(wrap)
+priv fn Every.go_by(mut e: Every, step: u32, worker: u64, last: u64) -> u64 {
+    // The first one of a place on the way back goes to it.
+    let at = last - (step >> STEP_IS_LAST).to_u64()
+    let place = at & ROOMS - 1
+    // There is the most that there can be until the first one is there.
+    let with_byte = std.num.min(e.rooms[place + 1].to_u32() + e.byte_prices[place].to_u32(), e.rooms[place].to_u32())
+    let with_copy = least16(with_step(e.rooms, e.own_prices, at, worker * ROOM_OF_WORKER, step)).to_u32()
+    e.rooms[place] = std.num.min(with_byte, with_copy).to_u16()
+    at
+}
+
+/// What is left takes from the place `at` of the rooms on, with each one of the lengths of a step. The prices are from `own` on.
+@inline(always)
+@overflow(wrap)
+priv fn with_step(rooms: [u16; 8208], prices: [u16; 8208], at: u64, own: u64, step: u32) -> simd<u16, 16> {
+    let first = (step & 511).to_u64() - (LENGTHS_OF_STEP - 1)
+    let after = std.simd.u16x16.load_slice(rooms, at + first & ROOMS - 1)
+    let length = std.simd.u16x16.load_slice(prices, own + (LENGTH_PRICES - (LENGTHS_OF_STEP - 1)) + (step & 511).to_u64())
+    let far = all16(prices[own + FAR_PRICES + (step >> STEP_SYMBOL & 31).to_u64()])
+    std.simd.u16x16.sat_add(std.simd.u16x16.sat_add(after, length), far)
+}
+
+/// The least of all.
+@inline(always)
+priv fn least16(x: simd<u16, 16>) -> u16 {
+    let a = std.simd.u16x16.to_array(x)
+    let b = std.simd.u16x16.to_array(least_of(x, std.simd.u16x16.from_array([
+        a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15], a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15],
+    ])))
+    let c = std.simd.u16x16.to_array(least_of(std.simd.u16x16.from_array(b), std.simd.u16x16.from_array([
+        b[4], b[5], b[6], b[7], b[4], b[5], b[6], b[7], b[4], b[5], b[6], b[7], b[4], b[5], b[6], b[7],
+    ])))
+    let d = std.simd.u16x16.to_array(least_of(std.simd.u16x16.from_array(c), std.simd.u16x16.from_array([
+        c[2], c[3], c[2], c[3], c[2], c[3], c[2], c[3], c[2], c[3], c[2], c[3], c[2], c[3], c[2], c[3],
+    ])))
+    std.simd.u16x16.to_array(least_of(std.simd.u16x16.from_array(d), std.simd.u16x16.from_array([
+        d[1], d[1], d[1], d[1], d[1], d[1], d[1], d[1], d[1], d[1], d[1], d[1], d[1], d[1], d[1], d[1],
+    ])))[0]
+}
+
+/// Finds the cheapest way from the place `from` of the piece up to `end` by the prices of each block, and makes its tokens. Says in `cuts` where
+/// they could be cut: each `gap` bytes at least. If it `is_end`, nothing goes on after `end`.
+fn Every.go_over(
+    mut e: Every, bytes: [u8], blocks: [Block], from: u64, end: u64, is_end: bool, gap: u64, mut tokens: [u32], mut cuts: Vec<End>,
+) {
+    e.go_back(bytes, blocks, from, end, is_end)
+    e.walk(bytes, blocks, from, end, gap, mut tokens, mut cuts)
+}
+
+/// Follows the cheapest way.
+@overflow(wrap)
+priv fn Every.walk(mut e: Every, bytes: [u8], blocks: [Block], from: u64, size: u64, gap: u64, mut tokens: [u32], mut cuts: Vec<End>) {
+    let place = from
+    let made: u64 = 0
+    let cut = from
+    let block: u64 = 0
+    let _ = std.slice.copy_from(mut e.own_prices[0..PRICES], e.prices[0..PRICES])
+    for strand in strand_of(from, size)..strands_of(size) {
+        let start = strand * STRAND
+        let end = end_of(strand, size)
+        let _ = std.slice.copy_from(mut e.rooms[BEFORE_COSTS..BEFORE_COSTS + end - start], e.costs[start..end])
+        e.take_after(0, strand, size)
+        while place < end {
+            while block + 1 < blocks.len() && blocks[block].to <= place {
+                block += 1
+                let _ = std.slice.copy_from(mut e.own_prices[0..PRICES], e.prices[block * PRICES..(block + 1) * PRICES])
+            }
+            let at = BEFORE_COSTS + place - start
+            let byte = bytes[FRONT + place]
+            let best = std.num.min(e.rooms[at + 1].to_u32() + e.own_prices[byte.to_u64()].to_u32(), 0xffff).to_u16()
+            let token = byte.to_u32()
+            let length: u64 = 1
+            // What is left was known when the way back got here: once something takes that, nothing takes less.
+            let known = e.rooms[at]
+            let (i, end_of_steps) = (e.firsts[place], e.firsts[place + 1])
+            while best > known && i < end_of_steps {
+                let step = e.steps[i.to_u64()]
+                let all = with_step(e.rooms, e.own_prices, at, 0, step)
+                let least = least16(all)
+                if least < best {
+                    best = least
+                    length = ((step & 511) - (all == all16(least)).bitmask().leading_zeros() + 16).to_u64()
+                    token = copy_token(length.to_u32(), step >> STEP_BACK & 32767)
+                }
+                i += 1
+            }
+            tokens[made] = token
+            made += 1
+            place += length
+            if place >= cut + gap {
+                cuts.push(End { token: made, at: place })
+                cut = place
+            }
+        }
+    }
+    if place > cut { cuts.push(End { token: made, at: place }) }
+}
+
+/// Forgets the places of the piece up to `to`, or a bit less, and returns how many they are.
+@overflow(wrap)
+fn Every.leave(mut e: Every, to: u64) -> u64 {
+    let n = std.num.min(to, e.grown) / STRAND * STRAND
+    let first = e.firsts[n]
+    let left = e.known - n
+    e.steps.copy_within(0, first.to_u64(), e.steps.len() - first.to_u64())
+    let steps = e.steps.len() - first.to_u64()
+    e.steps.truncate(steps)
+    for i in 0..left + 1 { e.firsts[i] = e.firsts[n + i] - first }
+    e.firsts.truncate(left + 1)
+    e.costs.copy_within(0, n, left)
+    e.known = left
+    e.grown -= n
+    n
+}

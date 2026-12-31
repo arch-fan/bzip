@@ -1,0 +1,95 @@
+/// The cases of the suite: what each one is called, what it does and what it costs.
+///
+/// The list is the same in every process, so a case is known by its position in it.
+namespace conformance
+
+/// Where `tools/corpus` leaves the files.
+const CORPUS: str = "target/corpus"
+
+/// Why a case failed, or why the suite cannot run.
+pub struct Failed { pub why: str }
+
+pub struct Case {
+    pub group: str
+    pub name: str
+    /// About how many microseconds it takes, to share the cases out between processes.
+    pub cost: u64
+    pub job: Job
+}
+
+pub enum Job {
+    /// Compress a file in every way, and open it with every library.
+    File(str)
+    /// Open what the other libraries write of a file.
+    Theirs(str)
+    /// Random data, options and calls, all from one seed.
+    Random { seed: u64, size: SampleSize }
+    /// Streams of random data, with some of their bytes changed.
+    Broken(u64)
+    /// The same with a longer one, that several threads open.
+    BrokenLong(u64)
+    /// One of [[VECTORS]].
+    Vector(u64)
+    /// A stream much longer than any table, in pieces.
+    Long(bzip.EncodeOptions)
+    /// One whose size does not fit in the 32 bits that gzip has for it.
+    Longest
+    /// The same by several threads.
+    LongestTogether
+    /// The memory of an encoder and of its decoder must not grow with the stream.
+    Memory(bzip.EncodeOptions)
+    /// The same by several threads.
+    MemoryTogether(bzip.EncodeOptions)
+    /// That of several threads that open what is all there must not grow with what comes out.
+    MemoryGiven
+}
+
+/// Every way to compress: each level, and without copies.
+fn all_ways() -> Vec<bzip.EncodeOptions> {
+    let all: Vec<bzip.EncodeOptions> = [.{ level: bzip.Level(level) } for level in bzip.MIN_LEVEL..bzip.MAX_LEVEL + 1]
+    all.push(.{ copies: false })
+    all
+}
+
+fn name_of(options: bzip.EncodeOptions) -> str { if options.copies { "level ${options.level}" } else { "without copies" } }
+
+/// Every case, in the order of the report.
+fn all_cases() -> Vec<Case> needs { std.sys.Fs } fails { Failed } {
+    let out: Vec<Case> = []
+    for set in ["small", "medium", "edge"] {
+        for file in list_files("$CORPUS/$set")? {
+            let path = "$CORPUS/$set/${file.name}"
+            let size = file_size(path)?
+            out.push(Case { group: "files", name: "$set/${file.name}", cost: 20_000 + size * 2, job: .File(path.clone()) })
+            out.push(Case { group: "others", name: "$set/${file.name}", cost: 20_000 + size * 2, job: .Theirs(path) })
+        }
+    }
+    // Most are small, because small ones find the same bugs and many more of them fit.
+    let sizes = [(SampleSize.Small, "small", 3000u64, 3000u64), (.Medium, "medium", 1000, 40_000), (.Large, "large", 60, 400_000)]
+    for (size, name, count, cost) in sizes {
+        for seed in 0..count { out.push(Case { group: "random", name: "$name $seed", cost, job: .Random { seed, size } }) }
+    }
+    for seed in 0..BROKEN_CASES { out.push(Case { group: "broken", name: "$seed", cost: 20_000, job: .Broken(seed) }) }
+    for seed in 0..LONG_BROKEN_CASES { out.push(Case { group: "broken", name: "long $seed", cost: 1_500_000, job: .BrokenLong(seed) }) }
+    for i in 0..VECTORS.len() { out.push(Case { group: "vectors", name: VECTORS[i].name.clone(), cost: 1000, job: .Vector(i) }) }
+    for way in all_ways() { out.push(Case { group: "long-streams", name: name_of(way), cost: cost_of(way.level), job: .Long(way) }) }
+    out.push(Case { group: "long-streams", name: "over 4 GiB", cost: 20_000_000, job: .Longest })
+    out.push(Case { group: "long-streams", name: "over 4 GiB by several threads", cost: 20_000_000, job: .LongestTogether })
+    add_memory(mut out)
+    out
+}
+
+priv const BROKEN_CASES: u64 = 2000
+priv const LONG_BROKEN_CASES: u64 = 200
+
+fn add_memory(mut out: Vec<Case>) {
+    for way in all_ways() { out.push(Case { group: "memory", name: name_of(way), cost: cost_of(way.level), job: .Memory(way) }) }
+    for level in [0u8, 1, 6, 11] {
+        let way: bzip.EncodeOptions = .{ level: bzip.Level(level) }
+        out.push(Case { group: "memory", name: "${name_of(way)} by several threads", cost: 9_000_000, job: .MemoryTogether(way) })
+    }
+    out.push(Case { group: "memory", name: "over 4 GiB of what is all there, by several threads", cost: 20_000_000, job: .MemoryGiven })
+}
+
+/// What a long stream costs.
+priv fn cost_of(level: bzip.Level) -> u64 { if level < 11 { 2_000_000 } else { 9_000_000 } }

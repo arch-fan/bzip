@@ -1,0 +1,84 @@
+/// Streams made by hand, that are at the edge of what is allowed or just over it.
+///
+/// The ones with a name of infcover.c are from the tests of zlib, whose licence is that of https://zlib.net/zlib_license.html.
+namespace conformance
+
+struct Vector {
+    name: str
+    format: bzip.Format
+    /// Its bytes, in base 16.
+    stream: str
+    /// Whether it is whole and right.
+    is_good: bool
+}
+
+const VECTORS: [Vector; 56] = [
+    Vector { name: "no distance has a word", format: .Deflate, stream: "05e0010900000080206cb3ffa3420c", is_good: true }
+    Vector { name: "one distance with a word of one bit", format: .Deflate, stream: "0de001090000008020fc5f6d6901", is_good: true }
+    Vector { name: "the word of one bit that is not there", format: .Deflate, stream: "0de001090000008020fc5f6de901", is_good: false }
+    Vector { name: "one distance with a word of two bits", format: .Deflate, stream: "0de001090000008020fc3f5d154e", is_good: false }
+    Vector { name: "two words of the four that there could be", format: .Deflate, stream: "05e0010900000080206cebffa940", is_good: false }
+    Vector { name: "only the end has a word", format: .Deflate, stream: "05e001090000008020fc7f2d00", is_good: true }
+    Vector { name: "too many words", format: .Deflate, stream: "05e0010900000080206cd3ffa304", is_good: false }
+    Vector { name: "no end of the block", format: .Deflate, stream: "05e0010900000080206cd3ffab00", is_good: false }
+    Vector { name: "a copy with no distances", format: .Deflate, stream: "0de001090000008020fc5f6d6101", is_good: false }
+    Vector { name: "the code of the lengths has words to spare", format: .Deflate, stream: "05e081090000008020cc66fb0f1506", is_good: false }
+    Vector { name: "force window allocation", format: .Deflate, stream: "6300", is_good: false }
+    Vector { name: "force window replacement", format: .Deflate, stream: "631805", is_good: false }
+    Vector { name: "force split window update", format: .Deflate, stream: "63186830d00000", is_good: true }
+    Vector { name: "use fixed blocks", format: .Deflate, stream: "0300", is_good: true }
+    Vector { name: "bad gzip method", format: .Gzip, stream: "1f8b0000", is_good: false }
+    Vector { name: "bad gzip flags", format: .Gzip, stream: "1f8b0880", is_good: false }
+    Vector { name: "bad zlib method", format: .Zlib, stream: "7785", is_good: false }
+    Vector { name: "set window size from header", format: .Zlib, stream: "0899", is_good: false }
+    Vector { name: "bad zlib window size", format: .Zlib, stream: "789c", is_good: false }
+    Vector { name: "check adler32", format: .Zlib, stream: "789c63000000010001", is_good: true }
+    Vector { name: "bad header crc", format: .Gzip, stream: "1f8b081e00000000000001000000000000", is_good: false }
+    Vector { name: "check gzip length", format: .Gzip, stream: "1f8b08020000000000001d2603000000000000000000", is_good: true }
+    Vector { name: "bad zlib header check", format: .Zlib, stream: "7890", is_good: false }
+    Vector { name: "need dictionary", format: .Zlib, stream: "08b800000001", is_good: false }
+    Vector { name: "compute adler32", format: .Zlib, stream: "789c6300", is_good: false }
+    Vector { name: "invalid stored block lengths", format: .Deflate, stream: "0000000000", is_good: false }
+    Vector { name: "invalid block type", format: .Deflate, stream: "06", is_good: false }
+    Vector { name: "stored", format: .Deflate, stream: "010100feff00", is_good: true }
+    Vector { name: "too many length or distance symbols", format: .Deflate, stream: "fc0000", is_good: false }
+    Vector { name: "invalid code lengths set", format: .Deflate, stream: "0400feff", is_good: false }
+    Vector { name: "invalid bit length repeat", format: .Deflate, stream: "0400244900", is_good: false }
+    Vector { name: "invalid bit length repeat again", format: .Deflate, stream: "040024e9ffff", is_good: false }
+    Vector { name: "invalid code -- missing end-of-block", format: .Deflate, stream: "040024e9ff6d", is_good: false }
+    Vector { name: "invalid literal/lengths set", format: .Deflate, stream: "048049922449922471ffff931100", is_good: false }
+    Vector { name: "invalid distances set", format: .Deflate, stream: "04804992244992240fb4ffffc384", is_good: false }
+    Vector { name: "invalid literal/length code", format: .Deflate, stream: "04c0810800000000207feb0b0000", is_good: false }
+    Vector { name: "invalid distance code", format: .Deflate, stream: "027effff", is_good: false }
+    Vector { name: "invalid distance too far back", format: .Deflate, stream: "0cc081000000000090ff6b0400", is_good: false }
+    Vector { name: "incorrect data check", format: .Gzip, stream: "1f8b0800000000000000030000000001", is_good: false }
+    Vector { name: "incorrect length check", format: .Gzip, stream: "1f8b080000000000000003000000000000000001", is_good: false }
+    Vector { name: "pull 17", format: .Deflate, stream: "05c0210d00000080b0fe6d2f916c", is_good: true }
+    Vector { name: "long code", format: .Deflate, stream: "05e0819124cbb22c49e20f2e8b9a47569ffbfeecd2ff1f", is_good: true }
+    Vector { name: "length extra", format: .Deflate, stream: "edc001010000004020ff571b422c4f", is_good: true }
+    Vector { name: "long distance and extra", format: .Deflate, stream: "edcfc1b12c4710c430fa6f351d0182593dfbbe2e2afc0f0c", is_good: true }
+    Vector {
+        name: "window end", format: .Deflate,
+        stream: "edc0810000000080a0fda917a9000000000000000000000000000000000000000000000000000000000000000006", is_good: true,
+    }
+    Vector { name: "inflate_fast TYPE return", format: .Deflate, stream: "02082080000300", is_good: true }
+    Vector { name: "window wrap", format: .Deflate, stream: "631805400c00", is_good: true }
+    Vector { name: "fast length extra bits", format: .Deflate, stream: "e5e081ad6dcbb22cc9011e5963ae7deefb4dfdb5354168ff7f0f000000", is_good: false }
+    Vector {
+        name: "fast distance extra bits", format: .Deflate, stream: "25fd81b56d59b66a49eaaf350634eb8cb9f6b91eef674950feffff3f0000",
+        is_good: false,
+    }
+    Vector { name: "fast invalid distance code", format: .Deflate, stream: "037e0000000000", is_good: false }
+    Vector { name: "fast invalid literal/length code", format: .Deflate, stream: "1b070000000000", is_good: false }
+    Vector {
+        name: "fast 2nd level codes and too far back", format: .Deflate, stream: "0dc701aeeb380c0441a08772dedffb1fb836b1385dffff00",
+        is_good: false,
+    }
+    Vector { name: "very common case", format: .Deflate, stream: "6318058c100800000000", is_good: true }
+    Vector { name: "contiguous and wrap around window", format: .Deflate, stream: "63606018c9000818181826c0280029000000", is_good: true }
+    Vector { name: "copy direct from output", format: .Deflate, stream: "6300030000000000", is_good: true }
+    Vector {
+        name: "a copy from the file before", format: .Gzip,
+        stream: "1f8b08000000000000ff010400fbff6161616145e598ad040000001f8b08000000000000ff0302002d7307f003000000", is_good: false,
+    }
+]

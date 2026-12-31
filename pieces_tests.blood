@@ -1,0 +1,353 @@
+namespace bzip
+
+/// What several threads make of `bytes` in chunks of up to `longest` bytes, with a flush after those places of it.
+priv fn pack_in_pieces(
+    bytes: [u8], options: EncodeOptions, flushes: [u64], seed: u64, longest: u64,
+) -> Vec<u8> needs { std.tasks.Tasks } {
+    with_parallel_encoder(options) { mut e =>
+        let (all, out): (Vec<u8>, Vec<u8>) = ([], [])
+        let state = seed
+        let at: u64 = 0
+        for i in 0..flushes.len() + 1 {
+            let end = if i < flushes.len() { flushes[i] } else { bytes.len() }
+            while at < end {
+                state = next(state)
+                let n = std.num.min((state >> 20) % longest + 1, end - at)
+                e.push(bytes[at..at + n], mut out)
+                at += n
+                all.push_bytes(out)
+                out.clear()
+            }
+            if i < flushes.len() { e.flush(mut out) }
+        }
+        e.finish(mut out)
+        all.push_bytes(out)
+        all
+    }
+}
+
+/// Words, bytes without order, and a run.
+priv fn of_three_kinds() -> Vec<u8> {
+    let bytes = words(3, 700_000)
+    bytes.push_bytes(disorder(4, 1_500_000))
+    bytes.push_bytes(Vec.filled(2_000_000, 7u8))
+    bytes
+}
+
+test "several threads compress in pieces to what they do at once" {
+    provide { std.tasks.PoolTasks } {
+        let bytes = of_three_kinds()
+        for copies in [true, false] {
+            let piece = bzip.parallel.piece_size(EncodeOptions { copies })
+            let sizes = [0u64, 1, piece - 1, piece, piece + 1, 2 * piece - 1, 2 * piece, 2 * piece + 1, bytes.len()]
+            for i in 0..sizes.len() {
+                let format = [Format.Gzip, .Zlib, .Deflate][i % 3]
+                let options = EncodeOptions { level: Level([1u8, 0, 6, 4][i % 4]), format, copies }
+                let some = bytes.view_of()[..sizes[i]]
+                let want = compress_parallel(some, options)
+                assert decompress_as(want, format, some.len())? == some
+                for longest in [piece / 20, piece, 3 * piece] { assert pack_in_pieces(some, options, [], i, longest) == want }
+            }
+        }
+    }
+}
+
+test "several threads compress one byte at a time" {
+    provide { std.tasks.PoolTasks } {
+        let bytes = of_three_kinds().view_of()[500_000..500_000 + bzip.parallel.PIECE + 9].to_vec()
+        let options = EncodeOptions { level: Level(1) }
+        assert pack_in_pieces(bytes, options, [], 1, 1) == compress_parallel(bytes, options)
+    }
+}
+
+test "what several threads flush does not depend on how it is cut" {
+    provide { std.tasks.PoolTasks } {
+        let bytes = of_three_kinds()
+        let piece = bzip.parallel.PIECE
+        // With nothing before, twice in the same place, at the end of a piece and next to it, and at the end of all.
+        let flushes = [0u64, 10, 10, 10 + piece, 11 + 2 * piece, 10 + 3 * piece, bytes.len()]
+        for (format, copies) in [(Format.Gzip, true), (.Zlib, true), (.Deflate, true), (.Gzip, false)] {
+            let options = EncodeOptions { level: Level(1), format, copies }
+            let want = pack_in_pieces(bytes, options, flushes, 1, bytes.len())
+            assert decompress_as(want, format, bytes.len())? == bytes
+            for longest in [70_000u64, piece + 1] { assert pack_in_pieces(bytes, options, flushes, 2, longest) == want }
+        }
+    }
+}
+
+priv fn decompress_as(stream: [u8], format: Format, max_out: u64) -> Vec<u8> fails { Error } {
+    let d = Decompressor.new()
+    let out: Vec<u8> = []
+    let _ = d.decompress_into(stream, format, max_out, mut out)?
+    out
+}
+
+test "all that several threads were given comes out with a flush" {
+    provide { std.tasks.PoolTasks } {
+        let bytes = of_three_kinds()
+        let got: Vec<u8> = []
+        with_parallel_encoder(EncodeOptions { level: Level(2) }) { mut e =>
+            let packed: Vec<u8> = []
+            let d = Decoder.new(.Gzip, bytes.len())
+            let at: u64 = 0
+            for size in [1u64, 100, 1_500_000, 0, 1_100_000, 3] {
+                e.push(bytes.view_of()[at..at + size], mut packed)
+                at += size
+                e.flush(mut packed)
+                assert d.push(packed, mut got)? == packed.len()
+                packed.clear()
+                assert got.view_of() == bytes.view_of()[..at]
+            }
+            e.finish(mut packed)
+            assert d.push(packed, mut got)? == packed.len()
+            d.finish()?
+        }
+        assert got.view_of() == bytes.view_of()[..2_600_104]
+    }
+}
+
+/// How the tests cut the input of the decoder, and how they share it out: from loads that hardly have more than what is of the next one to those
+/// of any input.
+@derive(Copy)
+priv struct Way { longest: u64, sizes: bzip.pieces.Sizes }
+
+priv const WAYS: [Way; 4] = [
+    .{ longest: 5000, sizes: .{ enough: 1, shortest: 8192, longest: 8193, longest_raw: 8192, much: 1 } },
+    .{ longest: 60_000, sizes: .{ enough: 3000, shortest: 9001, longest: 30_000, longest_raw: 70_000, much: 200_000 } },
+    .{ longest: 1_000_000, sizes: .{ enough: 40_000, shortest: 20_000, longest: 20_000, longest_raw: 20_000, much: 1 } },
+    .{ longest: 700_000, sizes: bzip.pieces.USUAL },
+]
+
+/// The most that can come out in a call.
+priv const MOST_OUT: u64 = 5 << 20
+
+/// What several threads get out of `gz`, and why they end.
+priv fn open_in_pieces(gz: [u8], format: Format, max_out: u64, way: Way) -> (Vec<u8>, Option<Error>) needs { std.tasks.Tasks } {
+    let all: Vec<u8> = []
+    let error: Option<Error> = .None
+    let desk = bzip.pieces.OpenDesk.new(format, max_out, way.sizes)
+    defer desk.close()
+    scope {
+        let team = fork { desk.run([]) }
+        defer {
+            desk.stop()
+            std.tasks.Task.join_ok(move team)
+        }
+        let d = ParallelDecoder { opener: bzip.pieces.Opener.new(desk) }
+        let out: Vec<u8> = []
+        let state = gz.len()
+        let at: u64 = 0
+        let is_over = false
+        while !is_over && error is .None {
+            state = next(state)
+            let end = std.num.min(at + (state >> 20) % way.longest + 1, gz.len())
+            if at < gz.len() { at += d.push(gz[at..end], mut out) catch { e => { error = .Some(e); 0 } } } else {
+                is_over = !(d.finish(mut out) catch { e => { error = .Some(e); false } })
+            }
+            assert out.len() <= MOST_OUT
+            all.push_bytes(out)
+            out.clear()
+        }
+        // It does not go on after an error.
+        if error is .Some(e) {
+            assert (try d.push(gz, mut out)).err() == .Some(e)
+            assert (try d.finish(mut out)).err() == .Some(e)
+            assert out.is_empty()
+        }
+    }
+    (move all, error)
+}
+
+/// The same with all of `gz` there.
+priv fn open_there(gz: [u8], format: Format, max_out: u64, sizes: bzip.pieces.Sizes) -> (Vec<u8>, Option<Error>) needs { std.tasks.Tasks } {
+    let all: Vec<u8> = []
+    let error: Option<Error> = .None
+    let desk = bzip.pieces.OpenDesk.new(format, max_out, sizes)
+    defer desk.close()
+    scope {
+        let team = fork { desk.run(gz) }
+        defer {
+            desk.stop()
+            std.tasks.Task.join_ok(move team)
+        }
+        let opener = bzip.pieces.Opener.new(desk)
+        let out: Vec<u8> = []
+        loop {
+            let has_more = opener.next(gz, mut out) catch { e => { error = .Some(e); false } }
+            assert out.len() <= MOST_OUT
+            all.push_bytes(out)
+            out.clear()
+            if !has_more { break }
+        }
+        if error is .Some(e) { assert (try opener.next(gz, mut out)).err() == .Some(e) }
+    }
+    (move all, error)
+}
+
+/// Checks that both do the same: what comes out, and the error after it. Answers whether it is opened.
+priv fn opens_the_same(gz: [u8], format: Format, max_out: u64, ways: [Way]) -> bool needs { std.tasks.Tasks } {
+    let (want, why) = open_alone(gz, format, max_out, 65_536)
+    for way in ways {
+        let (got, error) = open_in_pieces(gz, format, max_out, way)
+        assert error == why
+        assert got.len() == want.len()
+        assert got == want
+    }
+    // One of them is enough for each input: the rest is the same.
+    let (got, error) = open_there(gz, format, max_out, ways[gz.len() % ways.len()].sizes)
+    assert error == why
+    assert got == want
+    why is .None
+}
+
+test "several threads open in pieces what one does" {
+    provide { std.tasks.PoolTasks } {
+        let bytes = words(3, 500_000)
+        bytes.push_bytes(disorder(4, 400_000))
+        bytes.push_bytes(Vec.filled(5_000_000, 7u8))
+        bytes.push_bytes(words(8, 500_000))
+        for (level, format) in [(0u8, Format.Gzip), (1, .Zlib), (6, .Deflate), (9, .Gzip)] {
+            let options = EncodeOptions { level: Level(level), format }
+            for gz in [compress_with_options(bytes, options), compress_parallel(bytes, options)] {
+                assert opens_the_same(gz, format, bytes.len(), WAYS)
+                assert !opens_the_same(gz, format, bytes.len() - 1, WAYS)
+                assert !opens_the_same(gz.view_of()[..gz.len() - 1], format, bytes.len(), WAYS)
+            }
+        }
+    }
+}
+
+test "several threads open one byte at a time" {
+    provide { std.tasks.PoolTasks } {
+        let bytes = words(3, 300_000)
+        bytes.push_bytes(disorder(4, 50_000))
+        let gz = compress(bytes)
+        let ways = [Way { longest: 1, ..WAYS[0] }, .{ longest: 1, ..WAYS[1] }]
+        assert opens_the_same(gz, .Gzip, bytes.len(), ways)
+        assert !opens_the_same(gz.view_of()[..gz.len() - 9], .Gzip, bytes.len(), ways)
+    }
+}
+
+test "several threads open files one after another in pieces" {
+    provide { std.tasks.PoolTasks } {
+        for seed in 0..8u64 {
+            let state = seed
+            let stream: Vec<u8> = []
+            let size: u64 = 0
+            for i in 0..30u64 {
+                state = next(state)
+                // Often with nothing, or almost.
+                let bytes = words(state, (state >> 40) % ([1u64, 20, 3000, 200_000][(state >> 62)] + 1))
+                if i % 3 == 1 { bytes = disorder(state, bytes.len()) }
+                stream.push_bytes(compress_with_options(bytes, EncodeOptions { level: Level((i % 10).to_u8()) }))
+                size += bytes.len()
+                // There may be zeros between them, and at the end.
+                if state >> 32 & 3 == 0 { stream.push_bytes(Vec.filled((state >> 34) % 20_000, 0u8)) }
+            }
+            assert opens_the_same(stream, .Gzip, size, WAYS)
+            assert !opens_the_same(stream, .Gzip, size - 1, WAYS)
+            stream.push(5)
+            assert !opens_the_same(stream, .Gzip, size, WAYS)
+        }
+    }
+}
+
+test "several threads open in pieces headers of any length" {
+    provide { std.tasks.PoolTasks } {
+        let bytes = words(3, 90_000)
+        let gz = compress(bytes)
+        // From one that ends where what is of the next load does to the longest one that there can be, and one more.
+        for size in [8180u64, 8192, 8193, 16_384, 30_000, (1 << 20) - 1, 1 << 20, (1 << 20) + 1] {
+            let stream = gz.clone()
+            let start = stream.len()
+            stream.push_bytes([0x1f, 0x8b, 8, 8, 0, 0, 0, 0, 0, 3])
+            stream.push_bytes(Vec.filled(size - 11, 120u8))
+            stream.push(0)
+            assert stream.len() - start == size
+            stream.push_bytes(gz.view_of()[10..])
+            stream.push_bytes(gz)
+            assert opens_the_same(stream, .Gzip, bytes.len() * 3, WAYS) == (size <= 1 << 20)
+            // Without its end, and with nothing before it.
+            assert !opens_the_same(stream.view_of()[..start + size - 1], .Gzip, bytes.len() * 3, WAYS)
+            assert opens_the_same(stream.view_of()[start..], .Gzip, bytes.len() * 3, WAYS) == (size <= 1 << 20)
+        }
+    }
+}
+
+test "several threads refuse in pieces what one refuses, after the same bytes" {
+    provide { std.tasks.PoolTasks } {
+        let opened: u64 = 0
+        for seed in 0..24u64 {
+            let format: Format = match seed % 3 { 0 => .Gzip, 1 => .Zlib, _ => .Deflate }
+            let bytes = words(seed, 20_000 << seed % 4)
+            bytes.push_bytes(disorder(seed, 9000 << seed % 3))
+            bytes.push_bytes(bytes.view_of()[..15_000].to_vec())
+            let whole = compress_with_options(bytes, EncodeOptions { format, level: Level((seed % 11).to_u8()) })
+            if format == .Gzip { whole.push_bytes(compress(bytes)) }
+            let state = seed
+            for i in 0..24u64 {
+                state = next(state)
+                let stream = whole.clone()
+                let at = (state >> 20) % stream.len()
+                match i % 4 {
+                    0 => stream.truncate(at)
+                    1 => stream.push_bytes(disorder(state, 1 + at % 30))
+                    _ => stream[at] = stream[at] ^ (1u8 << (state >> 60).to_u8() % 8)
+                }
+                if opens_the_same(stream, format, bytes.len() * 3, WAYS[..3]) { opened += 1 }
+            }
+        }
+        assert opened > 0 && opened < 200
+    }
+}
+
+test "a few bytes that are many do not come out at once" {
+    provide { std.tasks.PoolTasks } {
+        let size: u64 = 60_000_000
+        let gz = compress_with_options(Vec.filled(size, 0u8), EncodeOptions { level: Level(1) })
+        for way in WAYS {
+            let (got, error) = open_in_pieces(gz, .Gzip, size, .{ longest: 1 << 20, ..way })
+            assert error is .None
+            assert got.len() == size
+            assert open_in_pieces(gz, .Gzip, size - 1, way).1 == .Some(Error.OutputTooLarge)
+            assert open_there(gz, .Gzip, size, way.sizes).0.len() == size
+        }
+    }
+}
+
+/// Fails in the middle.
+priv fn open_and_fail(gz: [u8]) needs { std.tasks.Tasks } fails { Error } {
+    with_parallel_decoder(.Gzip, std.u64.MAX) { mut d =>
+        let out: Vec<u8> = []
+        let _ = d.push(gz, mut out)?
+        fail Error.BadHeader
+    }
+}
+
+/// Fails with the first bytes that come out.
+priv fn refuse_all(gz: [u8]) needs { std.tasks.Tasks } fails { Error } {
+    decompress_parallel_to(gz, .Gzip, std.u64.MAX) { _ => fail Error.BadHeader }?
+}
+
+test "the threads go when nobody takes what they do" {
+    provide { std.tasks.PoolTasks } {
+        let bytes = words(3, 5_000_000)
+        let gz = compress(bytes)
+        for size in [0u64, 100, 1_000_000, gz.len()] {
+            let out: Vec<u8> = []
+            let taken = with_parallel_decoder(.Gzip, bytes.len()) { mut d => d.push(gz.view_of()[..size], mut out)? }
+            assert taken <= size
+            with_parallel_encoder(EncodeOptions { level: Level(1) }) { mut e => e.push(bytes.view_of()[..size], mut out) }
+        }
+        assert (try open_and_fail(gz)).err() == .Some(Error.BadHeader)
+        for bytes in [gz, compress(words(3, 1000))] { assert (try refuse_all(bytes)).err() == .Some(Error.BadHeader) }
+    }
+}
+
+test "in pieces where tasks run one after another" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let bytes = words(3, 9000)
+        let gz = pack_in_pieces(bytes, EncodeOptions { level: Level(1) }, [4000], 1, 4000)
+        assert opens_the_same(gz, .Gzip, bytes.len(), WAYS[..1])
+    }
+}

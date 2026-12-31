@@ -1,0 +1,10 @@
+# Builds, zig's cache (tools/blood), the rivals and the files that they are compared with (tools/rivals).
+/target/
+# What the suite links, of other people's libraries (tools/others).
+/conformance/lib/
+
+# What apm fetches and writes for agents to read, from apm.yml and apm.lock.yaml.
+# `mise run agents` fetches them.
+apm_modules/
+/.claude/
+/.mcp.json

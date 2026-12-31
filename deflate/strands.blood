@@ -1,0 +1,394 @@
+/// The way back of the densest levels: what is left takes from each place of a part on.
+///
+/// Each place waits for the next ones, so one after another they go slowly. The part is cut in 16 strands, and each step does one place of each
+/// strand at once: the last one of all of them, then the one before. What comes after a strand is not known by then, but it is what it was the
+/// last time that all this was done, and it is done several times.
+namespace bzip.deflate
+
+/// How many strands there are, at the most, and the least places that each one has, if there are several.
+const STRANDS: u64 = 16
+priv const SHORT_STRAND: u64 = 64
+/// The most rows, one for each place of a strand.
+const LONG_STRAND: u64 = 512
+/// Of how many rows after the strands it is known what is left from them on.
+const AFTER_ROWS: u64 = 264
+/// How many of the copies of each place are short: the nearest one of three bytes, of four, and so on up to eight. After them comes
+/// the long one.
+const SHORT_COPIES: u64 = 6
+const COPIES_OF_PLACE: u64 = 7
+/// The shortest one of the long ones.
+const LONG_ENOUGH: u16 = 7
+/// How many of its longest lengths are tried, one after another.
+const LENGTHS_OF_LONG: u64 = 4
+/// What is left takes from the end of a strand on: more than what the longest copy saves.
+priv const LEVEL: u16 = 18000
+/// The most that anything takes: less than what a copy does if there is none.
+priv const TOO_MUCH: u16 = 60000
+/// What the length of a long copy has besides it: with some bytes less, it can be as short as the others.
+priv const IS_LONG: u16 = 512
+/// As far as a copy goes, in what is left from each place on: eight bytes for each strand of each row.
+priv const REACH: u64 = LONGEST * 128
+
+/// What is known of the part that is being gone over. In a row, the strands are in the order that [[lane_of]] says.
+@align(64)
+struct Strands {
+    /// How many strands there are, and how many places each one has. The last one can have less.
+    many: u64
+    rows: u64
+    /// What is left takes from each place on, and from those after the strands.
+    costs: [u16; 12544]
+    /// That of each row and of the three next ones, by the strand.
+    nearby: [u8; 100352]
+    /// What the byte of each place takes.
+    bytes: [u16; 8192]
+    /// The length of the copy to take at each place, or 0 if it is a byte. And [[IS_LONG]], if it is the long one.
+    steps: [u16; 8192]
+    /// The same for a part that has several blocks, each strand from the one that has it.
+    mixed: [u16; 8192]
+    /// Each number up to 8, for all the strands.
+    numbers: [u16; 144]
+    /// The tokens of each strand from its start on, and how many. And where the last one ends.
+    walked: [u32; 8192]
+    walked_tokens: [u64; 16]
+    walked_to: [u64; 16]
+}
+
+fn Strands.new() -> Strands {
+    let numbers = [0u16; 144]
+    for i in 0..144u64 { numbers[i] = (i / STRANDS).to_u16() }
+    Strands {
+        many: 1, rows: 0, costs: [0; 12544], nearby: [0; 100352], bytes: [0; 8192], steps: [0; 8192], mixed: [0; 8192], numbers,
+        walked: [0; 8192], walked_tokens: [0; 16], walked_to: [0; 16],
+    }
+}
+
+/// Starts with a part of `size` places.
+@overflow(wrap)
+fn Strands.restart(mut s: Strands, size: u64) {
+    s.many = std.num.clamp(std.num.max(size / SHORT_STRAND, (size + LONG_STRAND - 1) / LONG_STRAND), 1, STRANDS)
+    s.rows = (size + s.many - 1) / s.many
+}
+
+/// Sets what is left after each strand of a part of which nothing is known: as if each byte took so much.
+@overflow(wrap)
+fn guess_after(each: u16, mut after: [u16]) {
+    for row in 0..AFTER_ROWS {
+        for k in 0..STRANDS { after[row * STRANDS + k] = LEVEL - row.to_u16() * each }
+    }
+}
+
+/// Makes what is left from each place on `part` 256ths of what it was.
+@overflow(wrap)
+fn change_after(part: u64, mut after: [u16]) {
+    for i in 0..after.len() { after[i] = LEVEL - ((LEVEL - after[i]).to_i16().to_i64() * part.to_i64() >> 8).to_u16() }
+}
+
+/// What each byte would take if there are so many copies as long as they can be in `size` of them, one after another: two bits, or less where
+/// there are many. If it were more than what a byte takes in a long run, all of them would be as they are but for the last ones.
+@overflow(wrap)
+fn guess_each(longest_ones: u32, size: u64) -> u16 {
+    let rest = size.saturating_sub(longest_ones.to_u64() * LONGEST)
+    std.num.max(rest * 2 * EIGHTH.to_u64() / size, 1).to_u16()
+}
+
+/// Sets what each byte of the part takes. `bytes` has them in rows.
+@inline(never)
+@overflow(wrap)
+fn Strands.set_bytes(mut s: Strands, bytes: [u8], prices: Costs) {
+    if bytes.len() < PART || s.rows > LONG_STRAND { return }
+    let own = bytes[0..PART]
+    let i: u64 = 0
+    while i < s.rows * STRANDS {
+        let place = i & (PART - 8)
+        let eight = std.bytes.load_u64_le(own, place)
+        for k in 0..8u64 { s.bytes[place + k] = prices.bytes[eight >> k * 8 & 255].to_u16() }
+        i += 8
+    }
+}
+
+/// Goes from the last row to the first one, and leaves in `steps` the length of the copy to take at each place. `after` is what is left from the
+/// first rows after each strand on, as far as `reach` rows. If `is_end`, nothing comes after the last strand, that ends with the part, of
+/// `size` places.
+@overflow(wrap)
+fn Strands.go_back(
+    mut s: Strands, symbols: [u8], ends: [u16], length_symbols: [u8], after: [u16], prices: Costs, size: u64, is_end: bool, reach: u64,
+) {
+    let many = (reach + 1) * STRANDS
+    let _ = std.slice.copy_from(mut s.costs[s.rows * STRANDS..s.rows * STRANDS + many], after[0..many])
+    if is_end {
+        // Nothing goes on after the end, so what there is there takes nothing.
+        let lane = lane_of(s.many - 1 & 15) & 15
+        for i in 0..reach + 1 { s.costs[(s.rows + i) * STRANDS + lane] = LEVEL }
+        for i in size - (s.many - 1) * s.rows..s.rows { s.bytes[i * STRANDS + lane] = 0 }
+    }
+    s.look_nearby(reach)
+    s.go_back_all(symbols, ends, length_symbols, prices)
+}
+
+/// Puts together what is left from each row and the three next ones on, for those after the strands.
+@inline(never)
+@overflow(wrap)
+priv fn Strands.look_nearby(mut s: Strands, reach: u64) {
+    for i in 0..reach - 2 {
+        let at = (s.rows + i) * STRANDS
+        let (a, b) = weave(std.simd.u16x16.load_slice(s.costs, at), std.simd.u16x16.load_slice(s.costs, at + 16))
+        let (c, d) = weave(std.simd.u16x16.load_slice(s.costs, at + 32), std.simd.u16x16.load_slice(s.costs, at + 48))
+        s.set_nearby(at, a, b, c, d)
+    }
+}
+
+/// The same for the row at `at`: `a` and `b` have what is left from it and from the next one, and the others, from the two after them.
+@inline(always)
+@overflow(wrap)
+priv fn Strands.set_nearby(
+    mut s: Strands, at: u64, a: simd<u16, 16>, b: simd<u16, 16>, c: simd<u16, 16>, d: simd<u16, 16>,
+) {
+    let (first, second) = weave_pairs(a, c)
+    let (third, fourth) = weave_pairs(b, d)
+    s.leave_two(at * 8, first)
+    s.leave_two(at * 8 + 16, second)
+    s.leave_two(at * 8 + 32, third)
+    s.leave_two(at * 8 + 48, fourth)
+}
+
+/// Each half apart: what is written whole and read soon after in small pieces makes some processors wait, if it has more than 16 bytes.
+@inline(always)
+@overflow(wrap)
+priv fn Strands.leave_two(mut s: Strands, at: u64, both: simd<u16, 16>) {
+    let all = std.simd.u32x8.to_array(pairs(both))
+    std.simd.u32x4.store(std.simd.u32x4.from_array([all[0], all[1], all[2], all[3]]), mut s.nearby, at)
+    std.simd.u32x4.store(std.simd.u32x4.from_array([all[4], all[5], all[6], all[7]]), mut s.nearby, at + 64)
+}
+
+/// What is left from the four last places where the long copy of a lane can end.
+@inline(always)
+@overflow(wrap)
+priv fn nearby_at(ahead: [u8], ends: [u16], lane: u64) -> u64 {
+    std.bytes.load_u64_le(ahead, (ends[lane] & 0x0ff0).to_u64() * 8 + lane * 8)
+}
+
+/// The same for eight lanes, from `lane` on and from the one eight after it: those of each one of the four lengths, by fours of lanes.
+@inline(always)
+@overflow(wrap)
+priv fn nearby_of(ahead: [u8], ends: [u16], lane: u64) -> (simd<u16, 16>, simd<u16, 16>) {
+    let some = std.simd.u64x4.from_array([
+        nearby_at(ahead, ends, lane), nearby_at(ahead, ends, lane + 2), nearby_at(ahead, ends, lane + 8), nearby_at(ahead, ends, lane + 10),
+    ])
+    let rest = std.simd.u64x4.from_array([
+        nearby_at(ahead, ends, lane + 1), nearby_at(ahead, ends, lane + 3), nearby_at(ahead, ends, lane + 9), nearby_at(ahead, ends, lane + 11),
+    ])
+    let (first, second) = weave(quarters(some), quarters(rest))
+    weave_pairs(first, second)
+}
+
+/// Four of 64 bits as 16 of 16.
+@inline(always)
+priv fn quarters(x: simd<u64, 4>) -> simd<u16, 16> {
+    let bytes = [0u8; 32]
+    std.simd.u64x4.store(x, mut bytes, 0)
+    std.simd.u16x16.load(bytes, 0)
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn Strands.go_back_all(mut s: Strands, symbols: [u8], ends: [u16], length_symbols: [u8], prices: Costs) {
+    if symbols.len() < COPIES_OF_PLACE * PART || ends.len() < PART || length_symbols.len() < LENGTHS_OF_LONG * PART || s.rows > LONG_STRAND { return }
+    let rows = s.rows
+    let near_halves = std.simd.u8x16.load(prices.near_halves, 0)
+    let far_halves = std.simd.u8x16.load(prices.far_halves, 0)
+    let near_lengths = std.simd.u8x16.load(prices.length_symbols, 0)
+    let far_lengths = std.simd.u8x16.load(prices.length_symbols, 16)
+    let short_prices = [all16(0); 6]
+    for k in 0..SHORT_COPIES { short_prices[k] = all16(prices.lengths[SHORTEST + k].to_u16()) }
+    let zero = all16(0)
+    let most = all16(TOO_MUCH)
+    let next = std.simd.u16x16.load_slice(s.costs, rows * STRANDS)
+    let (c, d) = weave(next, std.simd.u16x16.load_slice(s.costs, rows * STRANDS + 16))
+    let (e, f) = weave(std.simd.u16x16.load_slice(s.costs, rows * STRANDS + 16), std.simd.u16x16.load_slice(s.costs, rows * STRANDS + 32))
+    let i = rows
+    while i > 0 {
+        i -= 1
+        let place = (i & (LONG_STRAND - 1)) * STRANDS
+        let best = std.simd.u16x16.sat_add(next, std.simd.u16x16.load_slice(s.bytes, place))
+        let taken = zero
+        // The lengths go up, so the longest one of those that were the best ones up to them is the last one of them.
+        for k in 0..SHORT_COPIES {
+            let far = doubled(halves_of(std.simd.u8x16.load(symbols, k * PART + place), near_halves, far_halves))
+            let after = std.simd.u16x16.load_slice(s.costs, place + (SHORTEST + k) * STRANDS)
+            let with_copy = std.simd.u16x16.sat_add(after + short_prices[k], far)
+            best = least_of(best, with_copy)
+            taken = most_of(taken, std.simd.u16x16.select(best == with_copy, std.simd.u16x16.load_slice(s.numbers, (SHORTEST + k) * STRANDS), zero))
+        }
+        let ahead = s.nearby[place * 8..place * 8 + REACH]
+        let own = ends[place..place + STRANDS]
+        let (some, more) = nearby_of(ahead, own, 0)
+        let (others, more_others) = nearby_of(ahead, own, 4)
+        let (first, second) = weave_fours(some, others)
+        let (third, fourth) = weave_fours(more, more_others)
+        let after = [first, second, third, fourth]
+        // The same with the four lengths of the long one.
+        let least = most
+        let which = zero
+        for k in 0..LENGTHS_OF_LONG {
+            let symbol = std.simd.u8x16.load(length_symbols, k * PART + place)
+            let price = std.simd.u8x16.swizzle(near_lengths, symbol) | std.simd.u8x16.swizzle(far_lengths, symbol - std.simd.u8x16.splat(16))
+            let with_this = after[k] + widened(price)
+            least = least_of(least, with_this)
+            which = most_of(which, std.simd.u16x16.select(least == with_this, std.simd.u16x16.load_slice(s.numbers, k * STRANDS), zero))
+        }
+        let far = doubled(halves_of(std.simd.u8x16.load(symbols, SHORT_COPIES * PART + place), near_halves, far_halves))
+        let with_long = std.simd.u16x16.sat_add(least, far)
+        let long = which + (std.simd.u16x16.load_slice(own, 0) >> all16(4)) + all16(IS_LONG)
+        best = least_of(least_of(best, with_long), most)
+        taken = std.simd.u16x16.select(best == with_long, long, taken)
+        std.simd.u16x16.store_slice(best, mut s.costs, place)
+        std.simd.u16x16.store_slice(taken, mut s.steps, place)
+        let (a, b) = weave(best, next)
+        s.set_nearby(place, a, b, e, f)
+        // What the row before has two rows after it is what this one has one row after.
+        e = c
+        f = d
+        c = a
+        d = b
+        next = best
+    }
+}
+
+/// Half of what the distances of 16 places take, by their symbols, or 128 where there is none.
+@inline(always)
+@overflow(wrap)
+priv fn halves_of(symbol: simd<u8, 16>, near_halves: simd<u8, 16>, far_halves: simd<u8, 16>) -> simd<u8, 16> {
+    std.simd.u8x16.swizzle(near_halves, symbol) | std.simd.u8x16.swizzle(far_halves, symbol - std.simd.u8x16.splat(16))
+}
+
+/// Twice each byte, which is nearly all that fits if it is over 127.
+@inline(always)
+@overflow(wrap)
+priv fn doubled(halves: simd<u8, 16>) -> simd<u16, 16> {
+    let bytes = std.simd.u8x16.to_array(halves)
+    let all = [0u16; 16]
+    for k in 0..16u64 { all[k] = bytes[k].to_i8().to_i16().to_u16() }
+    let half = std.simd.u16x16.from_array(all)
+    half + half
+}
+
+/// Each byte in 16 bits.
+@inline(always)
+priv fn widened(x: simd<u8, 16>) -> simd<u16, 16> {
+    let bytes = std.simd.u8x16.to_array(x)
+    let all = [0u16; 16]
+    for k in 0..16u64 { all[k] = bytes[k].to_u16() }
+    std.simd.u16x16.from_array(all)
+}
+
+/// Keeps the steps of the strands from `first` to `last`, which are in the block that was looked at now.
+@overflow(wrap)
+fn Strands.keep(mut s: Strands, first: u64, last: u64) {
+    let is_so = [0u16; 16]
+    for k in first..last { is_so[lane_of(k & 15) & 15] = 0xffff }
+    let own = std.simd.u16x16.from_array(is_so)
+    for i in 0..s.rows & 1023 {
+        let at = (i & (LONG_STRAND - 1)) * STRANDS
+        let row = std.simd.u16x16.load_slice(s.steps, at) & own | std.simd.u16x16.load_slice(s.mixed, at) & ~own
+        std.simd.u16x16.store_slice(row, mut s.mixed, at)
+    }
+}
+
+/// Takes the steps that were kept.
+fn Strands.take_kept(mut s: Strands) { s.steps = s.mixed }
+
+/// Keeps what is left from the first places of the strands from `first` to `last` on, but for the first one of all of them, for the ones before.
+@overflow(wrap)
+fn Strands.leave_after(s: Strands, first: u64, last: u64, reach: u64, mut after: [u16]) {
+    for k in std.num.max(first, 1)..last { s.leave_start(k, lane_of(k - 1 & 15), reach, mut after) }
+}
+
+/// The same for one strand, in the lane `to`: as far as `reach` rows, that can be of several strands.
+@overflow(wrap)
+fn Strands.leave_start(s: Strands, strand: u64, to: u64, reach: u64, mut after: [u16]) {
+    let less: u16 = 0
+    let from: u64 = 0
+    let k = strand
+    while from <= reach {
+        let lane = lane_of(k & 15) & 15
+        less += s.costs[lane] - LEVEL
+        // After the last one there is only what was known before.
+        let n = if k + 1 < s.many { std.num.min(s.rows, reach + 1 - from) } else { reach + 1 - from }
+        for i in 0..n { after[(from + i) * STRANDS + (to & 15)] = s.costs[i * STRANDS + lane] - less }
+        from += n
+        k += 1
+    }
+}
+
+/// Follows the steps of each strand from its start, and makes tokens of them. `bytes` starts with the part, of `size` places.
+@inline(never)
+@overflow(wrap)
+fn Strands.walk(mut s: Strands, bytes: [u8], nears: [u16], size: u64) {
+    if bytes.len() < PART || nears.len() < COPIES_OF_PLACE * PART { return }
+    let first: u64 = 0
+    while first < s.many {
+        let (at, made, to) = ([0u64; 4], [0u64; 4], [0u64; 4])
+        for k in 0..4u64 {
+            let start = (first + k) * s.rows
+            to[k] = if start >= size { 0 } else { std.num.min(size - start, s.rows) }
+        }
+        // Each one waits for its last step, so they go four at once, while all of them are there.
+        while at[0] < to[0] || at[1] < to[1] || at[2] < to[2] || at[3] < to[3] {
+            for k in 0..4u64 {
+                if at[k] >= to[k] { continue }
+                let strand = first + k
+                let (token, length) = s.token_at(bytes, nears, strand, at[k])
+                s.walked[(strand & 15) * LONG_STRAND + (made[k] & (LONG_STRAND - 1))] = token
+                made[k] += 1
+                at[k] += length
+            }
+        }
+        for k in 0..4u64 {
+            s.walked_tokens[(first + k) & 15] = made[k]
+            s.walked_to[(first + k) & 15] = at[k]
+        }
+        first += 4
+    }
+}
+
+/// The token of a place, and how many bytes it is.
+@inline(always)
+@overflow(wrap)
+priv fn Strands.token_at(s: Strands, bytes: [u8], nears: [u16], strand: u64, at: u64) -> (u32, u64) {
+    let place = (at & (LONG_STRAND - 1)) * STRANDS + (lane_of(strand & 15) & 15)
+    let step = s.steps[place]
+    let length = (step & IS_LONG - 1).to_u64()
+    if length == 0 { return (bytes[(strand * s.rows + at) & (PART - 1)].to_u32(), 1) }
+    let near = nears[(if step >= IS_LONG { SHORT_COPIES } else { std.num.min(length - SHORTEST, SHORT_COPIES - 1) }) * PART + place]
+    (copy_token(length.to_u32(), (~near & 32767).to_u32()), length)
+}
+
+/// Appends to `tokens` those of the strand, from the row `from` on: up to where it meets the way from the start of the strand, step by
+/// step. Returns where it ends, in rows, and how many tokens there are.
+@overflow(wrap)
+fn Strands.follow(s: Strands, bytes: [u8], nears: [u16], strand: u64, from: u64, size: u64, mut tokens: [u32], made: u64) -> (u64, u64) {
+    let end = std.num.min(size - strand * s.rows, s.rows)
+    let own = s.walked[(strand & 15) * LONG_STRAND..(strand & 15) * LONG_STRAND + LONG_STRAND]
+    let at = from
+    let n = made
+    let met: u64 = 0
+    let i: u64 = 0
+    while at != met && at < end {
+        if at < met {
+            let (token, length) = s.token_at(bytes, nears, strand, at)
+            tokens[n] = token
+            n += 1
+            at += length
+        } else {
+            met += length_of(own[i])
+            i += 1
+        }
+    }
+    if at < end {
+        let rest = s.walked_tokens[strand & 15] - i
+        let _ = std.slice.copy_from(mut tokens[n..n + rest], own[i..i + rest])
+        n += rest
+        at = s.walked_to[strand & 15]
+    }
+    (at, n)
+}

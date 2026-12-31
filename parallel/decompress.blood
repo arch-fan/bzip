@@ -1,0 +1,580 @@
+/// One input, decompressed by several threads. Each one looks for a block from which it can go on in the middle of the stream, and decodes a
+/// strip from there without what comes before it. When it is known where the strip before ends, and that it is there where this one starts,
+/// what it lacks is put in its place.
+///
+/// This way is that of rapidgzip: see LICENSE.rapidgzip. That a strip fits in the cache of a core, and that whoever writes the output decodes
+/// while it waits for its part, are not.
+namespace bzip.parallel
+
+/// How many bytes of the input each strip has, more or less: at least, and at most. With longer ones less time goes in looking for where they
+/// start, and with shorter ones all the threads end at once.
+priv const SHORT: u64 = 1 << 16
+priv const LONG: u64 = 1 << 19
+
+/// With less than this, and less than that at the output, the threads take longer to start than one of them takes with all of it.
+priv const SMALL: u64 = 2 << 20
+priv const SMALL_OUT: u64 = 32 << 20
+
+/// How many bytes of the input come at most before the first flush, for others to be looked for.
+priv const FLUSHED: u64 = 1100000
+
+/// How many bytes of the input a block without compression takes at most.
+priv const LONGEST_RAW: u64 = 65540
+
+/// How many bytes of the output are expected of each one, at most.
+priv const MUCH: u64 = 2 << 20
+
+/// How many strips whoever is at the front leaves for the others to write before it writes too.
+priv const AHEAD: u64 = 4
+
+/// After more than so many stretches without a start, the next one that is looked at is farther each time, up to so many of them.
+priv const FEW: u64 = 3
+priv const FAR: u64 = 32
+
+/// How many starts that are not one are tried in a stretch.
+priv const TRIES: u64 = 4
+
+/// The most that is asked for without knowing whether it is needed, but for large inputs.
+priv const UNTOUCHED: u64 = 1 << 30
+
+/// How many bytes of the output each thread writes in one go.
+priv const TILE: u64 = 524288
+
+/// How much is written before the sum of it is made.
+priv const NEAR: u64 = 16384
+
+/// How the input is split.
+@derive(Copy)
+priv struct Stretches { size: u64, has_flushes: bool, is_raw: bool }
+
+/// From which bit on the strip of a stretch starts. After a flush, for there to be nothing before it that its copies can bring, if whoever
+/// wrote it did it for that; or if not, where there is a block without compression, if many are; or if not, from the first one of the stretch.
+priv fn Stretches.start(s: Stretches, input: [u8], index: u64) -> u64 {
+    let bit = index * s.size * 8
+    let end = bit + s.size * 8
+    if s.has_flushes && bzip.inflate.find_flush(input, bit, end) is .Some(flush) { return flush }
+    // Near, because in the middle of what cannot be compressed there is always one, and for all the strips to be alike.
+    if s.is_raw && bzip.inflate.find_raw(input, bit, std.num.min(bit + LONGEST_RAW * 8, end)) is .Some(raw) { return raw }
+    bit
+}
+
+/// What there is of each stretch.
+priv enum Slot {
+    /// Nobody has it yet.
+    Untaken
+    /// Somebody looks for where to start in it.
+    Searched
+    /// Somebody is decoding it from there.
+    Taken(bzip.inflate.Start)
+    Decoded { start: bzip.inflate.Start, stop: bzip.inflate.Stop, strip: Box<bzip.inflate.Strip> }
+    /// Nothing can be started in it, or it is used already.
+    Empty
+}
+
+/// Where what is known for sure ends.
+@derive(Copy)
+priv enum Front {
+    /// Before a block.
+    AtStart(bzip.inflate.Start)
+    /// Somewhere else, with the inflater as it is in [[Line.inflater]].
+    Inside { bit: u64 }
+    /// Somebody is going on from there.
+    Taken
+    /// At the end of the input.
+    AtEnd
+    /// Where the input is wrong, or too large.
+    Wrong
+}
+
+/// A strip whose place is known.
+priv struct Placed {
+    strip: Box<bzip.inflate.Strip>
+    /// Where it goes in the output.
+    from: u64
+    /// Its bytes, by what the strip says of them.
+    places: Vec<u8>
+}
+
+@derive(Copy)
+priv struct Need { from: u64, left: u64 }
+
+/// The end of a file: how much of the output comes before, and its trailer.
+@derive(Copy)
+priv struct FileEnd { at: u64, trailer: [u8; 8] }
+
+/// The checksum of what there is from a place of the output on.
+@derive(Copy)
+priv struct Span { from: u64, size: u64, sum: u32 }
+
+/// What all the threads share.
+priv struct Line {
+    /// How many bytes the input has, and how many each slot is for.
+    size: u64
+    stretch: u64
+    slots: Vec<Slot>
+    /// The first one that nobody has.
+    next: u64
+    front: Front
+    /// Those before this one are not needed any more.
+    first: u64
+    inflater: bzip.inflate.Inflater
+    /// How much of the output comes before the front, and how much of it is of the same file.
+    made: u64
+    known: u64
+    places: Vec<u8>
+    placed: Vec<std.sync.Shared<Placed>>
+    /// Where each one of those goes in the output, and how many bytes of it have not been written yet.
+    needs: Vec<Need>
+    spare: Vec<Box<bzip.inflate.Strip>>
+    spare_places: Vec<Vec<u8>>
+    /// How many strips there are, spare ones included.
+    strips: u64
+    most_strips: u64
+    ends: Vec<FileEnd>
+    spans: Vec<Span>
+    /// In how many stretches one after another there was nowhere to start.
+    misses: u64
+    /// How many threads wait for something to do.
+    waiting: u64
+}
+
+/// The line, and what those that wait for something in it, or look for something for it, have to know.
+priv linear struct Desk {
+    line: std.sync.Mutex<Line>
+    /// It is rung once for each one that waits.
+    bell: std.sync.Semaphore
+    /// The stretches before this one are not needed any more.
+    passed: std.sync.Atomic<u64>
+}
+
+/// From where a strip is decoded.
+@derive(Copy)
+priv enum Way {
+    /// From the first start of this stretch, without what comes before.
+    Apart { index: u64 }
+    /// From the front, which is at this bit, up to the next strip.
+    Next { bit: u64 }
+}
+
+/// What a thread does next.
+priv enum Job {
+    /// To write what this one has.
+    Write(std.sync.Shared<Placed>)
+    /// To decode in the strip that it has now.
+    Decode(Way)
+    Wait
+    Leave
+}
+
+/// What it has done, with the strip that it had.
+@derive(Copy)
+priv enum Result {
+    Nothing
+    Written { from: u64, size: u64 }
+    Guessed { index: u64, found: Option<(bzip.inflate.Start, bzip.inflate.Stop)> }
+    Followed { stop: Option<bzip.inflate.Stop> }
+}
+
+/// How the work is shared out: how many bytes of the input each strip has, more or less, how many of the output each thread writes in one go,
+/// how many strips there are, but for those that go on from the front, and whether they start after a flush where there is one.
+@derive(Copy)
+struct Shares { stretch: u64, tile: u64, strips: u64, has_flushes: bool, is_raw: bool }
+
+/// What `input` decompresses to, `max_out` bytes at most.
+fn decompress(input: [u8], format: bzip.Format, max_out: u64) -> Vec<u8> needs { std.tasks.Tasks } fails { bzip.Error } {
+    let threads = std.tasks.Tasks.width()
+    let size = size_inside(input, format) ?? input.len() * 4
+    if threads > 1 && (input.len() > SMALL || size > SMALL_OUT) {
+        let ratio = size / input.len() + 1
+        // Whoever leaves one now and then leaves the first one here.
+        let has_flushes = bzip.inflate.find_flush(input, 0, FLUSHED * 8) is .Some(_)
+        // What takes less can be longer: with nothing to copy from before, and above all with nothing compressed.
+        let is_raw = size < input.len() / 2 * 3
+        let (parts, most): (u64, u64) = if is_raw { (4, LONG * 2) } else if has_flushes { (8, LONG) } else { (16, LONG) }
+        let stretch = std.num.clamp(std.num.min(input.len() / threads / parts, MUCH / ratio), SHORT, most)
+        // Those that wait for others before them are few, and each one is memory.
+        let shares = Shares { stretch, tile: TILE, strips: threads + (threads + 1) / 2, has_flushes, is_raw }
+        if share_out(input, format, max_out, shares) is .Some(out) { return out }
+    }
+    // It is small, or something is wrong with it: one thread says what.
+    let out: Vec<u8> = []
+    let d = bzip.Decompressor.new()
+    let _ = d.decompress_into(input, format, max_out, mut out)?
+    out
+}
+
+/// The same by several threads, or none if anything is wrong.
+fn share_out(input: [u8], format: bzip.Format, max_out: u64, shares: Shares) -> Option<Vec<u8>> needs { std.tasks.Tasks } {
+    let names = bzip.frame.Names {}
+    let .Ok(.Some(start)) = try bzip.frame.read_header(input, 0, format, mut names) else { return .None }
+    let desk = Desk { line: std.sync.Mutex.new(new_line(input.len(), start, shares)), bell: std.sync.Semaphore.new(0), passed: std.sync.Atomic.new(0u64) }
+    let out = Vec.filled(std.num.min(size_inside(input, format) ?? guess_size(input.len()), max_out), 0u8)
+    let stretches = Stretches { size: shares.stretch, has_flushes: shares.has_flushes, is_raw: shares.is_raw }
+    let done: u64 = 0
+    let is_whole = loop {
+        let all = out.view_of_mut()
+        std.tasks.par_for_chunks_mut(mut all[done..], shares.tile, |tile, mut own| {
+            work(desk, input, format, stretches, done + tile * shares.tile, mut own)
+        })
+        // With no more room, there can still be files with nothing in them.
+        if all.len() == max_out { work(desk, input, format, stretches, max_out, mut all[max_out..]) }
+        done = out.len()
+        let (front, made, read) = desk.line.with { mut line => (line.front, line.made, line.read()) }
+        if front is .AtEnd && made <= done { break true }
+        if front is .Wrong || done == max_out { break false }
+        // There is more than what it said, or it said nothing. What is left will be as what there has been, and something more.
+        let left = std.num.min((input.len() - read) * (made / read + 1), max_out - done)
+        let more = Vec.filled(done + std.num.min(left + left / 8 + shares.tile, max_out - done), 0u8)
+        let new = more.view_of_mut()
+        std.tasks.par_for_chunks_mut(mut new[..done], shares.tile, |tile, mut own| {
+            let _ = std.slice.copy_from(mut own, out[tile * shares.tile..tile * shares.tile + own.len()])
+        })
+        out = move more
+    }
+    let Desk { line: last, .. } = move desk
+    let line = std.sync.Mutex.into_inner(move last)
+    out.truncate(line.made)
+    let is_right = is_whole && line.are_right(format)
+    for placed in move line.placed { std.sync.Shared.release(move placed) }
+    if is_right { .Some(out) } else { .None }
+}
+
+/// How much comes out, as a gzip file says at its end if there is only one, or none if it cannot be that.
+fn size_inside(input: [u8], format: bzip.Format) -> Option<u64> {
+    if format != .Gzip || input.len() < 4 { return .None }
+    let said = std.bytes.load_u32_le(input, input.len() - 4).to_u64()
+    // Nothing takes less than one part in 1,032, and only what cannot be compressed takes more than it was.
+    if said < input.len() / 8 * 7 || said / 1032 > input.len() { .None } else { .Some(said) }
+}
+
+/// How much is asked for if nobody says how much it is. What is not used is not taken from anybody, and to go on in another place is slow.
+priv fn guess_size(size: u64) -> u64 { std.num.max(size * 4, std.num.min(size * 16, UNTOUCHED)) }
+
+priv fn new_line(size: u64, body: u64, shares: Shares) -> Line {
+    let slots: Vec<Slot> = []
+    for _ in 0..(size + shares.stretch - 1) / shares.stretch { slots.push(.Untaken) }
+    Line {
+        size, stretch: shares.stretch, slots, next: 0, front: .Inside { bit: body * 8 }, first: 0,
+        inflater: bzip.inflate.Inflater.new(), made: 0, known: 0, places: bzip.inflate.new_places(), placed: Vec.new_linear(), needs: [],
+        spare: [], spare_places: [], strips: 0, most_strips: shares.strips, ends: [], spans: [], misses: 0, waiting: 0,
+    }
+}
+
+/// Writes `own`, which starts at `at` in the output, and decodes while there is nothing to write. Without any of it, it decodes until
+/// something goes there.
+priv fn work(
+    desk: Desk, input: [u8], format: bzip.Format, stretches: Stretches, at: u64, mut own: [u8],
+) {
+    let done: u64 = 0
+    let is_all = own.is_empty()
+    let tally = Tally { from: at, sum: bzip.frame.new_sum(format), spans: [] }
+    let result: Result = .Nothing
+    // The strip that is being decoded, while there is one.
+    let hand: Vec<Box<bzip.inflate.Strip>> = []
+    loop {
+        let (job, woken) = desk.line.with { mut line =>
+            let made = line.made
+            line.take_back(result, input, mut hand)
+            let is_front = result is .Followed { .. }
+            let job = if done < own.len() || is_all && line.made <= at { line.next_job(input, at + done, is_front, mut hand) } else { Job.Leave }
+            let woken = line.wake(made)
+            if job is .Wait { line.waiting += 1 }
+            desk.passed.store(line.first, .Relaxed)
+            (job, woken)
+        }
+        if woken > 0 { desk.bell.release(woken) }
+        result = .Nothing
+        match move job {
+            .Write(placed) => {
+                let (from, size) = placed.with { p => (p.from, tally.write(p, input, at + done, mut own[done..])) }
+                std.sync.Shared.release(move placed)
+                done += size
+                result = .Written { from, size }
+            }
+            .Decode(way) => {
+                let strip = hand[0].view_of_mut()
+                result = decode(mut strip[0], way, desk, input, format, stretches)
+            }
+            .Wait => desk.bell.acquire(1)
+            .Leave => break
+        }
+    }
+    tally.cut(at + done)
+    desk.line.with { mut line => line.spans.append_copy(tally.spans) }
+    // To give back so much memory takes time: each thread gives back a part.
+    loop {
+        let old = desk.line.with { mut line => line.old_strip() }
+        if old.is_empty() { break }
+    }
+}
+
+/// Fills a strip.
+priv fn decode(mut own: bzip.inflate.Strip, way: Way, desk: Desk, input: [u8], format: bzip.Format, stretches: Stretches) -> Result {
+    match way {
+        .Apart { index } => {
+            let (at, limit) = (stretches.start(input, index), stretches.start(input, index + 1))
+            let end = (index + 1) * stretches.size * 8
+            // If what looks like a block is not one, it can be the next one. After some of them, somebody wrote it for that.
+            let tries: u64 = 0
+            while at < end && tries < TRIES && desk.passed.load(.Relaxed) <= index {
+                match own.find_start(input, format, at, end) {
+                    .NotBefore(bit) => at = bit
+                    .At(start) => {
+                        desk.tell(index, .Some(start))
+                        if (try own.go(input, true, format, limit, desk.passed, index)) is .Ok(stop) { return .Guessed { index, found: .Some((start, stop)) } }
+                        desk.tell(index, .None)
+                        tries += 1
+                        at = start.bit + 1
+                    }
+                }
+            }
+            .Guessed { index, found: .None }
+        }
+        .Next { bit } => {
+            let index = bit / 8 / stretches.size
+            let limit = stretches.start(input, index)
+            if limit <= bit { limit = stretches.start(input, index + 1) }
+            .Followed { stop: (try own.go(input, true, format, limit, desk.passed, std.u64.MAX)).ok() }
+        }
+    }
+}
+
+/// Says where the strip of a stretch starts, or that it is not known after all, for nobody to wait for what is not coming.
+priv fn Desk.tell(desk: Desk, index: u64, start: Option<bzip.inflate.Start>) {
+    let woken = desk.line.with { mut line =>
+        line.slots[index] = if start is .Some(s) { .Taken(s) } else { .Searched }
+        if start is .Some(_) { 0 } else { std.mem.replace(mut line.waiting, 0) }
+    }
+    if woken > 0 { desk.bell.release(woken) }
+}
+
+/// The checksums of what a thread writes, apart for each file.
+priv struct Tally { from: u64, sum: bzip.inflate.Sum, spans: Vec<Span> }
+
+/// Copies to `out` what is in the input from `from` on.
+priv fn copy_raw(input: [u8], from: u64, mut out: [u8]) { let _ = std.slice.copy_from(mut out, input[from..from + out.len()]) }
+
+/// Ends one at `at`.
+priv fn Tally.cut(mut t: Tally, at: u64) {
+    if at > t.from { t.spans.push(Span { from: t.from, size: at - t.from, sum: t.sum.value }) }
+    t.from = at
+    t.sum = bzip.inflate.Sum.new(t.sum.kind)
+}
+
+/// Writes to `own` what a strip has from the place `at` of the output on. Answers how many bytes that is.
+priv fn Tally.write(mut t: Tally, placed: Placed, input: [u8], at: u64, mut own: [u8]) -> u64 {
+    let strip = placed.strip.view_of()
+    let skipped = at - placed.from
+    // The file before can have ended in a strip with nothing to write.
+    if skipped == 0 { t.cut(at) }
+    let size = std.num.min(strip[0].size() - skipped, own.len())
+    let next = strip[0].ends.view_of().partition_point(|end| end.size < skipped)
+    let done: u64 = 0
+    loop {
+        let is_end = next < strip[0].ends.len() && strip[0].ends[next].size - skipped <= size
+        let end = if is_end { strip[0].ends[next].size - skipped } else { size }
+        while done < end {
+            let n = std.num.min(end - done, NEAR)
+            strip[0].write(skipped + done, placed.places, mut own[done..done + n]) { _, from, mut raw => copy_raw(input, from, mut raw) }
+            t.sum.pos = done
+            t.sum.add(own, done + n)
+            done += n
+        }
+        if !is_end { return size }
+        t.cut(at + done)
+        next += 1
+    }
+}
+
+/// What there is to do for whoever needs the output from `at` on.
+///
+/// Whoever comes from the front goes on there first if nobody else has what is next: the others can write meanwhile, and not that.
+priv fn Line.next_job(mut line: Line, input: [u8], at: u64, is_front: bool, mut hand: Vec<Box<bzip.inflate.Strip>>) -> Job {
+    line.advance(input)
+    let front = line.open_front()
+    if at < line.made && !(is_front && front is .Some(_) && line.needs.len() < AHEAD) {
+        let i = line.needs.view_of().partition_point(|need| need.from <= at) - 1
+        return .Write(line.placed[i].share())
+    }
+    if line.front is .AtEnd | .Wrong { return .Leave }
+    if front is .Some(bit) {
+        let strip = line.new_strip()
+        let own = strip.view_of_mut()
+        let index = bit / 8 / line.stretch
+        let next = bit
+        let is_file = false
+        if line.front is .AtStart(start) {
+            next = own[0].inflater.start_at(input, start)
+            is_file = start.kind == .File
+        } else { std.mem.swap(mut line.inflater, mut own[0].inflater) }
+        own[0].follow(next, is_file, line.places, line.known)
+        line.front = .Taken
+        line.next = std.num.max(line.next, index + 1)
+        hand.push(move strip)
+        return .Decode(.Next { bit })
+    }
+    if line.has_slot() {
+        let index = line.next
+        line.next += 1
+        line.slots[index] = .Searched
+        hand.push(line.new_strip())
+        return .Decode(.Apart { index })
+    }
+    .Wait
+}
+
+/// At which bit somebody has to go on from the front, if nobody does.
+priv fn Line.open_front(line: Line) -> Option<u64> {
+    match line.front {
+        .AtEnd | .Wrong | .Taken => .None
+        .Inside { bit } => .Some(bit)
+        .AtStart(start) => match line.slots[start.bit / 8 / line.stretch] {
+            // Who starts at something else is wrong, and who does not know where to start can take long.
+            .Taken(other) => if start == other { .None } else { .Some(start.bit) }
+            _ => .Some(start.bit)
+        }
+    }
+}
+
+/// Whether there is a stretch to look for a start in, and a strip for it.
+priv fn Line.has_slot(line: Line) -> bool { line.next < line.slots.len() && (line.spare.len() > 0 || line.strips < line.most_strips) }
+
+/// How many of those that wait have something to do now, if `made` bytes were made before.
+priv fn Line.wake(mut line: Line, made: u64) -> u64 {
+    let is_new = line.made > made || line.front is .AtEnd | .Wrong || line.open_front() is .Some(_)
+    let woken = if is_new { line.waiting } else if line.has_slot() { std.num.min(line.waiting, 1) } else { 0 }
+    line.waiting -= woken
+    woken
+}
+
+priv fn Line.new_strip(mut line: Line) -> Box<bzip.inflate.Strip> {
+    if line.spare.is_empty() { line.strips += 1 }
+    line.spare.pop() ?? Box.new(bzip.inflate.Strip.new())
+}
+
+/// One that is not needed any more, if there is one.
+priv fn Line.old_strip(mut line: Line) -> Vec<Box<bzip.inflate.Strip>> {
+    let old: Vec<Box<bzip.inflate.Strip>> = []
+    if !(line.front is .AtEnd) { return old }
+    old.push(line.spare.pop() ?? return old)
+    old
+}
+
+/// Keeps what a thread has done.
+priv fn Line.take_back(mut line: Line, result: Result, input: [u8], mut hand: Vec<Box<bzip.inflate.Strip>>) {
+    match result {
+        .Nothing => {}
+        .Written { from, size } => {
+            let i = line.needs.view_of().partition_point(|need| need.from < from)
+            line.needs[i].left -= size
+            if line.needs[i].left == 0 {
+                let _ = line.needs.remove(i) ?? return
+                // In the order of the output, as those of `needs`.
+                for k in i + 1..line.placed.len_linear() { std.slice.swap(mut line.placed, k - 1, k) }
+                let .Ok(last) = try line.placed.pop_linear() else { return }
+                match std.sync.Shared.try_unwrap(move last) {
+                    .Ok(p) => {
+                        let Placed { strip, places, .. } = move p
+                        line.spare.push(move strip)
+                        line.spare_places.push(move places)
+                    }
+                    .Err(other) => std.sync.Shared.release(move other)
+                }
+            }
+        }
+        .Guessed { index, found } => {
+            let strip = hand.pop() ?? return
+            line.slots[index] = .Empty
+            line.misses = if found is .None { line.misses + 1 } else { 0 }
+            // Where nobody finds anything, almost all of them wait to write instead.
+            if line.misses > FEW { line.next = std.num.max(line.next, index + std.num.min(line.misses, FAR)) }
+            if found is .Some((start, stop)) && index >= line.first {
+                line.slots[index] = .Decoded { start, stop, strip: move strip }
+            } else { line.spare.push(move strip) }
+        }
+        .Followed { stop } => {
+            let strip = hand.pop() ?? return
+            if stop is .Some(s) { line.place(move strip, s, input) } else { line.front = .Wrong }
+        }
+    }
+}
+
+/// Puts in their place the strips that are next.
+priv fn Line.advance(mut line: Line, input: [u8]) {
+    while line.front is .AtStart(at) {
+        let index = at.bit / 8 / line.stretch
+        // Those that were jumped over started at something else.
+        while line.first < index { line.drop_slot(line.first); line.first += 1 }
+        if line.slots[index] is .Untaken | .Searched | .Taken(_) | .Empty { return }
+        let slot = std.mem.replace(mut line.slots[index], .Empty)
+        if move slot is .Decoded { start, stop, strip } {
+            if start == at && strip.view_of()[0].can_follow(line.known) { line.place(move strip, stop, input) } else {
+                line.spare.push(move strip)
+                return
+            }
+        }
+    }
+}
+
+/// How many bytes of the input come before the front, more or less, and never 0.
+priv fn Line.read(line: Line) -> u64 {
+    let bit = match line.front {
+        .AtStart(start) => start.bit
+        .Inside { bit } => bit
+        _ => line.next * line.stretch * 8
+    }
+    std.num.clamp(bit / 8, 1, line.size)
+}
+
+/// Frees what there is of a stretch that nobody needs.
+priv fn Line.drop_slot(mut line: Line, index: u64) {
+    if line.slots[index] is .Searched | .Taken(_) { return }
+    if std.mem.replace(mut line.slots[index], .Empty) is .Decoded { strip, .. } { line.spare.push(move strip) }
+}
+
+/// Puts the strip that starts at the front in its place. What stopped it is at the front now.
+priv fn Line.place(mut line: Line, move strip: Box<bzip.inflate.Strip>, stop: bzip.inflate.Stop, input: [u8]) {
+    let from = line.made
+    let own = strip.view_of_mut()
+    line.known = own[0].known_after(line.known)
+    line.made += own[0].size()
+    for i in 0..own[0].ends.len() {
+        let end = own[0].ends[i]
+        line.ends.push(FileEnd { at: from + end.size, trailer: end.trailer })
+    }
+    line.front = match stop {
+        .AtStart(start) => .AtStart(start)
+        .AtEnd => .AtEnd
+        .Unneeded | .NoInput => .Wrong
+        .NoRoom => {
+            std.mem.swap(mut line.inflater, mut own[0].inflater)
+            .Inside { bit: own[0].place.bit }
+        }
+    }
+    if line.made == from {
+        line.spare.push(move strip)
+        return
+    }
+    let after = line.spare_places.pop() ?? bzip.inflate.new_places()
+    own[0].places_after(line.places, mut after) { _, from, mut raw => copy_raw(input, from, mut raw) }
+    let places = std.mem.replace(mut line.places, move after)
+    line.needs.push(Need { from, left: line.made - from })
+    line.placed.push_linear(std.sync.Shared.new(Placed { strip: move strip, from, places: move places }))
+}
+
+/// Whether each file has the checksum and the size that its trailer says.
+priv fn Line.are_right(mut line: Line, format: bzip.Format) -> bool {
+    line.spans.sort_by_key(|span| span.from)
+    let next: u64 = 0
+    let from: u64 = 0
+    for end in line.ends {
+        let sum = bzip.frame.new_sum(format)
+        while next < line.spans.len() && line.spans[next].from < end.at {
+            sum.append(line.spans[next].sum, line.spans[next].size)
+            next += 1
+        }
+        if (try bzip.frame.check_trailer(end.trailer, 0, format, sum.value, end.at - from)).is_err() { return false }
+        from = end.at
+    }
+    true
+}

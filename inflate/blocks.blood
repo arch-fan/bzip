@@ -1,0 +1,215 @@
+/// The blocks of a deflate stream (RFC 1951).
+namespace bzip.inflate
+
+/// What a stream, or a block, is waiting for.
+@derive(Copy, Eq)
+enum Need {
+    /// It has ended.
+    Nothing
+    Input
+    Room
+}
+
+@derive(Copy, Eq)
+priv enum Stage { Header, Stored, Codes, End }
+
+/// What is being decoded.
+struct Inflater {
+    tables: Tables
+    stage: Stage = .Header
+    /// Whether this block is the last one.
+    last: bool = false
+    /// How many bytes are left of a block without compression.
+    left: u64 = 0
+}
+
+fn Inflater.new() -> Inflater { Inflater { tables: Tables.new() } }
+
+/// Forgets what it was decoding.
+fn Inflater.restart(mut s: Inflater) {
+    s.stage = .Header
+    s.last = false
+}
+
+/// The order in which a block says how long the codes of the code lengths are.
+priv const ORDER: [u8; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+
+/// Reads the codes of a block and makes their tables. If they are not whole yet, nothing changes and it answers false.
+@inline(never)
+@overflow(wrap)
+priv fn read_codes(input: [u8], mut p: Place, mut tables: Tables) -> bool fails { bzip.Error } {
+    let bit = p.bit
+    let end = input.len() * 8
+    let word = bits_at(input, bit)
+    if end - bit < 14 { return false }
+    let literals = (word & 31) + 257
+    let distances = (word >> 5 & 31) + 1
+    let n = (word >> 10 & 15) + 4
+    if literals > 286 || distances > 30 { fail bzip.Error.Corrupt }
+    bit += 14
+    word = bits_at(input, bit)
+    let short = [0u8; 19]
+    // 57 bits are all of them.
+    for i in 0..n {
+        short[ORDER[i].to_u64()] = (word & 7).to_u8()
+        word >>= 3
+    }
+    bit += n * 3
+    if bit > end { return false }
+    let codes = make_short(short)?
+    // What is written past the end is not looked at: up to 138 of them, and 8 at a time.
+    let lengths = [0u8; 480]
+    let all = literals + distances
+    let i: u64 = 0
+    // There is nothing before the first one to repeat: a length that there is not.
+    let before: u64 = 255
+    while i < all {
+        word = bits_at(input, bit)
+        // Each of them takes 14 at most.
+        for _ in 0..4u64 {
+            let e = codes[word & 127].to_u64()
+            let takes = e & 15
+            let value = if e >> 24 != 0 { before } else { e >> 16 }
+            before = value
+            std.bytes.store_u64_le_slice(mut lengths, i & 511, value * 0x0101_0101_0101_0101)
+            i += (e >> 8 & 15) + (low(word, takes) >> (e >> 4 & 7))
+            word >>= takes
+            bit += takes
+            if i >= all { break }
+        }
+        if bit > end { return false }
+    }
+    if i != all || lengths[256] == 0 || lengths[0] == 255 { fail bzip.Error.Corrupt }
+    tables.fixed = false
+    if !tables.literals.set(lengths[0..literals], false) || !tables.fars.set(lengths[literals..all], true) { fail bzip.Error.Corrupt }
+    // The end is about as frequent as one in how many symbols there are: a short block does not pay for a large table.
+    let left = input.len() - (bit >> 3)
+    let most: u64 = if left < 500 { 9 } else if left < 1500 { 10 } else if left < 4000 { 11 } else { 12 }
+    tables.fill(std.num.min(std.num.max(lengths[256].to_u64() + 1, 9), most))
+    p.bit = bit
+    true
+}
+
+/// The table of the codes for code lengths. For each 7 bits:
+///
+/// - 0 to 3: how many it takes.
+/// - 4 to 6: how many of them are before the extra ones.
+/// - 8 to 11: how many times it is, without the extra bits.
+/// - 16 to 19: the length.
+/// - 24: whether it is the one before instead.
+@overflow(wrap)
+priv fn make_short(lengths: [u8; 19]) -> [u32; 128] fails { bzip.Error } {
+    let table = [0u32; 128]
+    let counts = [0u32; 8]
+    for bits in lengths { counts[bits.to_u64() & 7] += 1 }
+    counts[0] = 0
+    let next = [0u32; 8]
+    let code: u32 = 0
+    let used: u32 = 0
+    for bits in 1..8u64 {
+        code = (code + counts[bits - 1]) << 1
+        next[bits] = code
+        used += counts[bits] << (7 - bits).to_u32()
+    }
+    if used != 128 { fail bzip.Error.Corrupt }
+    for symbol in 0..19u64 {
+        let bits = lengths[symbol].to_u32() & 7
+        if bits == 0 { continue }
+        let e = match symbol {
+            16 => bits + 2 | bits << 4 | 3 << 8 | 1 << 24
+            17 => bits + 3 | bits << 4 | 3 << 8
+            18 => bits + 7 | bits << 4 | 11 << 8
+            _ => bits | bits << 4 | 1 << 8 | symbol.to_u32() << 16
+        }
+        let at = (next[bits.to_u64()].reverse_bits() >> (32 - bits)).to_u64()
+        next[bits.to_u64()] += 1
+        while at < 128 {
+            table[at] = e
+            at += 1 << bits.to_u64()
+        }
+    }
+    table
+}
+
+/// Reads the header of the next block, and its codes if it has them. If it is not whole yet, nothing changes and it answers false.
+@overflow(wrap)
+fn Inflater.open_block(mut s: Inflater, input: [u8], mut p: Place) -> bool fails { bzip.Error } {
+    let end = input.len() * 8
+    let bit = p.bit
+    let header = bits_at(input, bit) & 7
+    if end - bit < 3 { return false }
+    bit += 3
+    let kind = header >> 1
+    if kind == 3 { fail bzip.Error.Corrupt }
+    if kind == 0 {
+        bit = (bit + 7) & ~7
+        let size = bits_at(input, bit)
+        if bit + 32 > end { return false }
+        if size & 0xFFFF != size >> 16 & 0xFFFF ^ 0xFFFF { fail bzip.Error.Corrupt }
+        s.left = size & 0xFFFF
+        p.bit = bit + 32
+        s.stage = .Stored
+    } else if kind == 1 && bit + 7 <= end && low(bits_at(input, bit), 7) == 0 {
+        // Many programs end a stream with an empty one, which is not worth a table: it is as one of the others with nothing in it.
+        s.left = 0
+        p.bit = bit + 7
+        s.stage = .Stored
+    } else {
+        p.bit = bit
+        if kind == 1 { s.tables.set_fixed() } else if !read_codes(input, mut p, mut s.tables)? {
+            p.bit = bit - 3
+            return false
+        }
+        s.stage = .Codes
+    }
+    s.last = header & 1 == 1
+    true
+}
+
+/// Whether what comes next is of a block without compression, which this opens if its header is whole.
+@overflow(wrap)
+fn Inflater.is_raw_next(mut s: Inflater, input: [u8], mut p: Place) -> bool fails { bzip.Error } {
+    if s.stage == .Header && bits_at(input, p.bit) & 6 == 0 { s.open_block(input, mut p)? } else { s.stage == .Stored }
+}
+
+/// What there is of the block without compression that is open, `most` bytes at most, which count as decoded.
+@overflow(wrap)
+fn Inflater.take_raw(mut s: Inflater, input: [u8], mut p: Place, most: u64) -> [u8] {
+    let from = p.bit >> 3
+    let n = std.num.min(std.num.min(s.left, input.len() - from), most)
+    p.bit += n * 8
+    s.left -= n
+    if s.left == 0 { s.stage = if s.last { .End } else { .Header } }
+    input[from..from + n]
+}
+
+/// Decodes what is left of the block that is open, while there is enough input and room.
+@overflow(wrap)
+fn Inflater.go_on(mut s: Inflater, input: [u8], mut dst: [u8], mut p: Place, mut sum: Sum) -> Need fails { bzip.Error } {
+    if s.stage == .Stored {
+        let from = p.bit >> 3
+        let n = std.num.min(s.left, std.num.min(input.len() - from, dst.len() - p.pos))
+        sum.add_copy(input[from..from + n], mut dst[p.pos..p.pos + n])
+        p.bit += n * 8
+        p.pos += n
+        s.left -= n
+        sum.pos = p.pos
+        if s.left > 0 { return if p.pos == dst.len() { .Room } else { .Input } }
+    } else {
+        let need = run(input, mut dst, mut s.tables, mut p, mut sum)?
+        sum.add(dst, p.pos)
+        if need != .Nothing { return need }
+    }
+    s.stage = if s.last { .End } else { .Header }
+    .Nothing
+}
+
+/// Decodes while there is enough input and room. What was decoded before has to be in `dst`, before `p.pos`, 32 KiB at least.
+fn Inflater.go(mut s: Inflater, input: [u8], mut dst: [u8], mut p: Place, mut sum: Sum) -> Need fails { bzip.Error } {
+    loop {
+        if s.stage == .End { return .Nothing }
+        if s.stage == .Header && !s.open_block(input, mut p)? { return .Input }
+        let need = s.go_on(input, mut dst, mut p, mut sum)?
+        if need != .Nothing { return need }
+    }
+}

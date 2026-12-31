@@ -1,0 +1,139 @@
+/// Codes made before knowing the input, for the texts that are so short that making their own ones takes longer than all the rest.
+///
+/// There are two: one for texts and programs, and one for what is mostly numbers, as the paths of a drawing. They are the best ones for the
+/// tokens of level 1 of 672 files of up to 8 KB, each one with the same weight: parts of the texts of the Calgary and Canterbury corpora, and
+/// scripts, styles and drawings of 14 packages of npm. No word has more than 11 bits, and all the symbols have one.
+namespace bzip.deflate
+
+/// How many bits each symbol takes, as in [[Codes]].
+priv const READY_LENGTHS: [[u8; 320]; 2] = [
+    [
+        11, 11, 11, 11, 11, 11, 11, 11, 11, 7, 5, 11, 11, 10, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11,
+        3, 10, 8, 10, 9, 10, 9, 7, 7, 7, 8, 10, 7, 7, 6, 7, 8, 8, 9, 10, 10, 10, 10, 11, 11, 11, 7, 7, 10, 7, 10, 10,
+        9, 8, 9, 8, 9, 8, 9, 10, 9, 8, 11, 11, 9, 8, 9, 9, 9, 11, 9, 8, 8, 10, 10, 10, 11, 10, 11, 9, 10, 9, 11, 8,
+        9, 5, 7, 6, 6, 4, 6, 7, 6, 5, 9, 8, 6, 6, 5, 5, 6, 10, 5, 5, 5, 6, 7, 7, 8, 7, 10, 8, 9, 7, 11, 11,
+        11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11,
+        11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11,
+        11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11,
+        11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11,
+        10, 11, 11, 6, 6, 6, 7, 7, 8, 7, 8, 8, 9, 8, 9, 9, 10, 10, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 0, 0,
+        9, 8, 9, 10, 9, 8, 7, 6, 4, 4, 3, 4, 3, 4, 3, 4, 4, 4, 4, 5, 5, 7, 7, 8, 9, 10, 11, 11, 11, 11, 0, 0,
+    ],
+    [
+        11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 8, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11,
+        3, 9, 7, 11, 11, 11, 11, 9, 9, 9, 11, 10, 7, 5, 4, 6, 5, 5, 4, 5, 5, 5, 5, 6, 5, 6, 7, 10, 8, 8, 8, 11,
+        9, 9, 8, 7, 11, 11, 7, 11, 9, 8, 11, 11, 7, 8, 11, 9, 11, 11, 11, 9, 9, 10, 9, 11, 11, 9, 11, 11, 10, 11, 11, 10,
+        11, 7, 9, 6, 8, 6, 7, 7, 7, 7, 11, 10, 7, 7, 6, 6, 7, 11, 7, 6, 6, 9, 7, 7, 8, 8, 8, 10, 11, 10, 11, 11,
+        11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11,
+        11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 10, 10, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11,
+        11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 9, 11, 11, 11, 11, 11, 11, 11, 11,
+        10, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11,
+        9, 11, 11, 7, 7, 8, 8, 9, 9, 8, 8, 9, 10, 9, 9, 9, 10, 10, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 0, 0,
+        11, 10, 5, 7, 6, 6, 5, 5, 3, 3, 3, 4, 3, 4, 4, 5, 4, 5, 5, 7, 7, 10, 10, 10, 10, 11, 11, 11, 11, 11, 0, 0,
+    ],
+]
+
+/// The start of a block with each one, which is the last of all, and how many bits it has.
+priv const HEADS: [[u8; 96]; 2] = [
+    [
+        237, 93, 5, 96, 27, 71, 22, 61, 4, 205, 93, 143, 25, 95, 221, 52, 146, 92, 105, 101, 167, 112, 119, 82,
+        213, 198, 113, 156, 198, 119, 113, 146, 139, 221, 246, 122, 105, 206, 25, 237, 254, 213, 78, 188, 59, 179, 157, 153,
+        149, 172, 58, 58, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 134, 222, 237, 174, 100, 217, 113, 210, 30, 99,
+        156, 198, 218, 255, 223, 127, 255, 125, 152, 145, 156, 30, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ],
+    [
+        237, 93, 5, 128, 27, 199, 21, 45, 195, 149, 25, 225, 89, 5, 219, 141, 230, 239, 204, 31, 216, 89, 229, 238,
+        106, 159, 90, 213, 215, 234, 234, 182, 118, 220, 186, 77, 155, 202, 123, 43, 104, 164, 93, 85, 187, 150, 238, 46,
+        77, 153, 153, 153, 153, 49, 41, 51, 51, 130, 75, 144, 50, 51, 179, 91, 233, 206, 190, 115, 108, 39, 101, 206,
+        104, 119, 230, 189, 247, 223, 255, 243, 103, 164, 64, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ],
+]
+priv const HEAD_BITS: [u64; 2] = [674, 669]
+
+/// The same as they are looked up.
+priv const READY: [Spelling; 2] = [spelling_of(READY_LENGTHS[0]), spelling_of(READY_LENGTHS[1])]
+
+priv fn spelling_of(lengths: [u8; 320]) -> Spelling {
+    let words = [0u16; 320]
+    // Of each length, one word after another.
+    for (first, end) in [(0u64, 286u64), (FAR, FAR + 30)] {
+        let word: u32 = 0
+        for bits in 1..16u8 {
+            for i in first..end {
+                if lengths[i] != bits { continue }
+                words[i] = turned(word, bits.to_u32())
+                word += 1
+            }
+            word <<= 1
+        }
+    }
+    let s = Spelling.new()
+    for i in 0..286u64 { s.set_near(i, lengths[i], words[i]) }
+    for i in 0..30u64 { s.set_far(i, lengths[FAR + i], words[FAR + i]) }
+    s.end = words[END].to_u64()
+    s.end_bits = lengths[END].to_u64()
+    s
+}
+
+/// Which codes to use without looking at the tokens.
+@derive(Copy)
+enum Ready {
+    /// Those of [[READY]].
+    Told(u64)
+    /// The ones that nobody has to be told.
+    Known
+}
+
+/// An input that is shorter takes less with the codes that nobody has to be told.
+priv const TOO_SHORT: u64 = 600
+/// How much of the input is looked at to know what it is.
+priv const SAMPLE: u64 = 1024
+
+/// The codes for an input that is not longer than a part, if it is a text.
+@overflow(wrap)
+fn ready_for(data: [u8]) -> Option<Ready> {
+    let sample = data[0..std.num.min(data.len(), SAMPLE)]
+    let odd: u32 = 0
+    let digits: u32 = 0
+    let i: u64 = 0
+    while i + 32 <= sample.len() {
+        let bytes = std.simd.u8x32.load(sample, i)
+        odd += (bytes - std.simd.u8x32.splat(9) > std.simd.u8x32.splat(117)).bitmask().popcount()
+        digits += (bytes - std.simd.u8x32.splat(48) < std.simd.u8x32.splat(10)).bitmask().popcount()
+        i += 32
+    }
+    if odd.to_u64() * 32 > i { return .None }
+    if data.len() < TOO_SHORT { return .Some(.Known) }
+    .Some(.Told(if digits.to_u64() * 4 > i { 1 } else { 0 }))
+}
+
+/// Writes the block of all the tokens that there are, those of `data`, which is the only one.
+@overflow(wrap)
+fn Blocks.write_ready(mut b: Blocks, ready: Ready, data: [u8], mut out: Vec<u8>) {
+    let before = out.len()
+    // No token takes more than 12 bits for each of its bytes.
+    out.resize_u8(before + 96 + data.len() / 2 * 3 + 16 + SLACK, 0)
+    let dst = out.view_of_mut()
+    b.pen.writer.at = before
+    match ready {
+        .Told(which) => {
+            let bits = HEAD_BITS[which & 1]
+            let _ = std.slice.copy_from(mut dst[before..before + 96], HEADS[which & 1])
+            b.pen.writer.at = before + bits / 8
+            b.pen.writer.put(mut dst, HEADS[which & 1][bits / 8].to_u64(), bits & 7)
+            READY[which & 1].write(b.tokens[0..b.made], mut b.pen.writer, mut dst)
+        }
+        .Known => {
+            b.pen.writer.put(mut dst, 3, 3)
+            KNOWN.write(b.tokens[0..b.made], mut b.pen.writer, mut dst)
+        }
+    }
+    let at = b.pen.writer.at
+    if at > before + data.len() + 5 {
+        out.truncate(before)
+        b.pen.writer = Writer.new()
+        b.pen.raw(data, true, mut out)
+    } else {
+        out.truncate(at)
+    }
+}

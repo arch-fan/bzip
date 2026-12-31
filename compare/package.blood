@@ -1,0 +1,8 @@
+/// Size, time and memory against other libraries. A package apart because it reads files and starts programs, and `bzip` has no capabilities.
+/// `mise run compare` runs it.
+Package {
+    name: "compare"
+    entry: "compare.main"
+    caps: [.Env, .Fs, .Process, .Scheduler, .Stdio]
+    deps: [Dep { name: "bzip", source: .Path { path: ".." } }]
+}

@@ -1,0 +1,212 @@
+/// The functions of `libdeflate.h`, with its names, its types and what it says they do. Here there is only what C needs: pointers,
+/// and compressors that last from one call to another.
+///
+/// A trap does not end the program: the function returns zero. That is how those that compress say that it didn't fit, but for those that
+/// decompress it is that all went well, so they ask another one, for which zero is that it didn't.
+namespace capi
+
+/// What C has of a compressor or of a decompressor: a number that says which one it is, and not an address. `std.hot` only gives it to one
+/// thread at a time, and to nobody once it is freed.
+priv const COMPRESSOR: std.hot.BoxKey<Compressor> = std.hot.box_key<Compressor>()
+priv const DECOMPRESSOR: std.hot.BoxKey<bzip.Decompressor> = std.hot.box_key<bzip.Decompressor>()
+priv const NOTHING: u64 = 0
+
+/// The level that -1 is.
+priv const USUAL_LEVEL: i32 = 6
+
+/// The values of `libdeflate_result`.
+priv const SUCCESS: u32 = 0
+priv const BAD_DATA: u32 = 1
+priv const SHORT_OUTPUT: u32 = 2
+priv const INSUFFICIENT_SPACE: u32 = 3
+
+/// How many bytes `struct libdeflate_options` has: its own size, and two functions.
+priv const OPTIONS_SIZE: u64 = 24
+
+/// A compressor of C has its level.
+priv struct Compressor {
+    level: bzip.Level
+    inner: bzip.Compressor
+}
+
+/// This library, called by itself. Blood can't make a `[u8]` of a pointer and a size, but its functions for C get one, without a copy.
+priv shareable extern service Own {
+    priv fn decompress(state: u64, format: u32, input: Option<std.ffi.Ptr<u8>>, input_size: u64, output: Option<std.ffi.MutPtr<u8>>, output_size: u64, mut taken: u64, mut written: u64) -> u32 = "blood_bzip_decompress";
+    priv fn crc32(before: u32, bytes: Option<std.ffi.Ptr<u8>>, size: u64) -> u32 = "blood_bzip_crc32";
+    priv fn adler32(before: u32, bytes: Option<std.ffi.Ptr<u8>>, size: u64) -> u32 = "blood_bzip_adler32";
+}
+
+/// What this one answers: what `libdeflate_result` has and one more, for zero to be a trap.
+@c_fn("blood_bzip_decompress")
+priv fn decompress_apart(state: u64, format: u32, input: [u8], mut output: [u8], mut taken: u64, mut written: u64) -> u32 {
+    let .Claimed(claim) = move std.hot.try_box_lease<bzip.Decompressor>(state, DECOMPRESSOR) else { return BAD_DATA + 1 }
+    let (lease, d) = move claim
+    let answer = try {
+        let (size, used) = d.decompress_to_slice(input, format_of(format), mut output)?
+        written = size
+        taken = used
+        SUCCESS
+    } catch {
+        bzip.Error.OutputTooLarge => INSUFFICIENT_SPACE
+        bzip.Error.BadHeader | bzip.Error.Corrupt | bzip.Error.Truncated | bzip.Error.ChecksumMismatch => BAD_DATA
+    }
+    std.hot.box_restore(move lease, move d)
+    answer + 1
+}
+
+priv const DEFLATE: u32 = 0
+priv const ZLIB: u32 = 1
+priv const GZIP: u32 = 2
+
+priv fn format_of(number: u32) -> bzip.Format {
+    match number { DEFLATE => .Deflate, ZLIB => .Zlib, _ => .Gzip }
+}
+
+/// Decompresses, and leaves the sizes where C wants them, if it does.
+priv fn decompress(
+    state: u64, format: u32, input: Option<std.ffi.Ptr<u8>>, input_size: u64, output: Option<std.ffi.MutPtr<u8>>, output_size: u64,
+    taken_to: Option<std.ffi.MutPtr<u64>>, written_to: Option<std.ffi.MutPtr<u64>>,
+) -> u32 needs { std.Unsafe, Own } {
+    let (taken, written) = (0u64, 0u64)
+    let answer = Own.decompress(state, format, input, input_size, output, output_size, mut taken, mut written)
+    if answer != SUCCESS + 1 { return if answer == 0 { BAD_DATA } else { answer - 1 } }
+    if taken_to is .Some(at) { at.write(taken) }
+    if written_to is .Some(at) { at.write(written) } else if written != output_size { return SHORT_OUTPUT }
+    SUCCESS
+}
+
+@export("libdeflate_alloc_compressor")
+priv fn alloc_compressor(level: i32) -> u64 {
+    if level < -1 || level > bzip.MAX_LEVEL.to_i32() { return NOTHING }
+    let own = bzip.Level((if level < 0 { USUAL_LEVEL } else { level }).to_u8())
+    match std.hot.try_box_new_shared<Compressor>(Compressor { level: own, inner: bzip.Compressor.new() }) {
+        .Ok(state) => state
+        .Err(_) => NOTHING
+    }
+}
+
+/// Whether these options ask for something that there is: Blood has its own functions to get memory with, and whoever gives others may count on
+/// them to free it all, or to limit it.
+priv fn has_options(options: std.ffi.Ptr<u64>) -> bool needs { std.Unsafe } {
+    options.read() == OPTIONS_SIZE && options.add(1).read() == 0 && options.add(2).read() == 0
+}
+
+@export("libdeflate_alloc_compressor_ex")
+priv fn alloc_compressor_with(level: i32, options: std.ffi.Ptr<u64>) -> u64 {
+    provide { std.Unsafe } { if has_options(options) { alloc_compressor(level) } else { NOTHING } }
+}
+
+@export("libdeflate_free_compressor")
+priv fn free_compressor(state: u64) { let _ = std.hot.try_box_drop<Compressor>(state) }
+
+priv fn compress(state: u64, input: [u8], format: bzip.Format, mut output: [u8]) -> u64 {
+    let .Claimed(claim) = move std.hot.try_box_lease<Compressor>(state, COMPRESSOR) else { return 0 }
+    let (lease, c) = move claim
+    let size = c.inner.compress_to_slice(input, bzip.EncodeOptions { level: c.level, format }, mut output) ?? 0
+    std.hot.box_restore(move lease, move c)
+    size
+}
+
+@c_fn("libdeflate_deflate_compress")
+priv fn compress_deflate(state: u64, input: [u8], mut output: [u8]) -> u64 { compress(state, input, .Deflate, mut output) }
+
+@c_fn("libdeflate_zlib_compress")
+priv fn compress_zlib(state: u64, input: [u8], mut output: [u8]) -> u64 { compress(state, input, .Zlib, mut output) }
+
+@c_fn("libdeflate_gzip_compress")
+priv fn compress_gzip(state: u64, input: [u8], mut output: [u8]) -> u64 { compress(state, input, .Gzip, mut output) }
+
+/// All the levels have the same. What is not in any memory gets the largest number that there is.
+priv fn bound(size: u64, format: bzip.Format) -> u64 {
+    if size > std.i64.MAX.to_u64() { std.u64.MAX } else { bzip.compress_bound(size, format) }
+}
+
+@export("libdeflate_deflate_compress_bound")
+priv fn deflate_bound(_state: u64, size: u64) -> u64 { bound(size, .Deflate) }
+
+@export("libdeflate_zlib_compress_bound")
+priv fn zlib_bound(_state: u64, size: u64) -> u64 { bound(size, .Zlib) }
+
+@export("libdeflate_gzip_compress_bound")
+priv fn gzip_bound(_state: u64, size: u64) -> u64 { bound(size, .Gzip) }
+
+@export("libdeflate_alloc_decompressor")
+priv fn alloc_decompressor() -> u64 {
+    match std.hot.try_box_new_shared<bzip.Decompressor>(bzip.Decompressor.new()) {
+        .Ok(state) => state
+        .Err(_) => NOTHING
+    }
+}
+
+@export("libdeflate_alloc_decompressor_ex")
+priv fn alloc_decompressor_with(options: std.ffi.Ptr<u64>) -> u64 {
+    provide { std.Unsafe } { if has_options(options) { alloc_decompressor() } else { NOTHING } }
+}
+
+@export("libdeflate_free_decompressor")
+priv fn free_decompressor(state: u64) { let _ = std.hot.try_box_drop<bzip.Decompressor>(state) }
+
+@export("libdeflate_deflate_decompress")
+priv fn decompress_deflate(
+    state: u64, input: Option<std.ffi.Ptr<u8>>, input_size: u64, output: Option<std.ffi.MutPtr<u8>>, output_size: u64,
+    written: Option<std.ffi.MutPtr<u64>>,
+) -> u32 {
+    provide { std.Unsafe, Own } { decompress(state, DEFLATE, input, input_size, output, output_size, .None, written) }
+}
+
+@export("libdeflate_deflate_decompress_ex")
+priv fn decompress_deflate_with(
+    state: u64, input: Option<std.ffi.Ptr<u8>>, input_size: u64, output: Option<std.ffi.MutPtr<u8>>, output_size: u64,
+    taken: Option<std.ffi.MutPtr<u64>>, written: Option<std.ffi.MutPtr<u64>>,
+) -> u32 {
+    provide { std.Unsafe, Own } { decompress(state, DEFLATE, input, input_size, output, output_size, taken, written) }
+}
+
+@export("libdeflate_zlib_decompress")
+priv fn decompress_zlib(
+    state: u64, input: Option<std.ffi.Ptr<u8>>, input_size: u64, output: Option<std.ffi.MutPtr<u8>>, output_size: u64,
+    written: Option<std.ffi.MutPtr<u64>>,
+) -> u32 {
+    provide { std.Unsafe, Own } { decompress(state, ZLIB, input, input_size, output, output_size, .None, written) }
+}
+
+@export("libdeflate_zlib_decompress_ex")
+priv fn decompress_zlib_with(
+    state: u64, input: Option<std.ffi.Ptr<u8>>, input_size: u64, output: Option<std.ffi.MutPtr<u8>>, output_size: u64,
+    taken: Option<std.ffi.MutPtr<u64>>, written: Option<std.ffi.MutPtr<u64>>,
+) -> u32 {
+    provide { std.Unsafe, Own } { decompress(state, ZLIB, input, input_size, output, output_size, taken, written) }
+}
+
+@export("libdeflate_gzip_decompress")
+priv fn decompress_gzip(
+    state: u64, input: Option<std.ffi.Ptr<u8>>, input_size: u64, output: Option<std.ffi.MutPtr<u8>>, output_size: u64,
+    written: Option<std.ffi.MutPtr<u64>>,
+) -> u32 {
+    provide { std.Unsafe, Own } { decompress(state, GZIP, input, input_size, output, output_size, .None, written) }
+}
+
+@export("libdeflate_gzip_decompress_ex")
+priv fn decompress_gzip_with(
+    state: u64, input: Option<std.ffi.Ptr<u8>>, input_size: u64, output: Option<std.ffi.MutPtr<u8>>, output_size: u64,
+    taken: Option<std.ffi.MutPtr<u64>>, written: Option<std.ffi.MutPtr<u64>>,
+) -> u32 {
+    provide { std.Unsafe, Own } { decompress(state, GZIP, input, input_size, output, output_size, taken, written) }
+}
+
+@c_fn("blood_bzip_crc32")
+priv fn crc32_apart(before: u32, bytes: [u8]) -> u32 { std.hash.crc32_from(before, bytes) }
+
+@c_fn("blood_bzip_adler32")
+priv fn adler32_apart(before: u32, bytes: [u8]) -> u32 { std.compress.deflate.adler32_from(before, bytes) }
+
+/// Without an address, it is the one to start with, and so it is in the other one.
+@export("libdeflate_crc32")
+priv fn crc32(before: u32, bytes: Option<std.ffi.Ptr<u8>>, size: u64) -> u32 {
+    provide { std.Unsafe, Own } { if bytes is .Some(_) { Own.crc32(before, bytes, size) } else { 0 } }
+}
+
+@export("libdeflate_adler32")
+priv fn adler32(before: u32, bytes: Option<std.ffi.Ptr<u8>>, size: u64) -> u32 {
+    provide { std.Unsafe, Own } { if bytes is .Some(_) { Own.adler32(before, bytes, size) } else { 1 } }
+}

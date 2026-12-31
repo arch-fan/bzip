@@ -1,0 +1,21 @@
+#!/bin/sh
+# Writes the tables of the README between their marks, docs/benchmarks.md and the charts of docs/:
+#   readme-tables          measures everything again, on a core of each kind and with all the threads
+#   readme-tables --kept   with what target/compare/{fast,slow,threads}.txt have, which has to be of this commit
+# It fails without touching them if it can't reserve the cores or if something of this library was not measured.
+set -eu
+cd "$(dirname "$0")/.."
+if [ "${1-}" != --kept ]; then
+  # Hours go by between one core and the other, and sudo forgets the password before.
+  sudo -v
+  (while kill -0 $$ 2>/dev/null && sudo -n -v 2>/dev/null; do sleep 60; done) </dev/null >/dev/null 2>&1 &
+  for kind in fast slow; do tools/compare --reserved "$kind"; done
+  tools/compare threads
+fi
+when="on $(date -r target/compare/fast.txt +%F)"
+# Without a version there is only the date: a commit may not be one that others can find.
+if version=$(git describe --tags --match 'v*' 2>/dev/null); then
+  [ -z "$(git status --porcelain -- '*.blood')" ] || version="$version with changes"
+  when="with version $version of this library, $when"
+fi
+exec target/compare/compare --report "$when"

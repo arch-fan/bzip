@@ -1,0 +1,30 @@
+#!/bin/sh
+# Builds the libraries that the suite of conformance/ calls, with conformance/others.c, in conformance/lib/libothers.a: Blood only links
+# what is inside a package. ISA-L goes without its assembly, which asks for another assembler and does the same.
+set -eu
+cd "$(dirname "$0")/.."
+root=$PWD out=target/others rivals=$root/target/rivals
+export XDG_CACHE_HOME="$root/target/blood/cache"
+tools/rivals zlib libdeflate isa-l zopfli
+
+# compile NAME FILE...: the objects of one library, once. Others have files with the same names, so each one has its folder.
+compile() {
+  name=$1
+  shift
+  [ -e "$out/$name.o" ] && return
+  mkdir -p "$out/$name"
+  (cd "$out/$name" && zig cc -O2 -w -c -DHAVE_UNISTD_H -I"$rivals/isa-l/include" "$@")
+  zig ld.lld -r -o "$out/$name.o" "$out/$name"/*.o
+}
+compile zlib "$rivals"/zlib/*.c
+compile libdeflate "$rivals"/libdeflate/lib/*.c "$rivals"/libdeflate/lib/x86/*.c
+compile zopfli "$rivals"/zopfli/src/zopfli/[!z]*.c "$rivals"/zopfli/src/zopfli/zlib_container.c "$rivals"/zopfli/src/zopfli/zopfli_lib.c
+igzip=$rivals/isa-l/igzip crc=$rivals/isa-l/crc
+compile isa-l "$igzip"/igzip.c "$igzip"/hufftables_c.c "$igzip"/igzip_base.c "$igzip"/igzip_icf_base.c "$igzip"/adler32_base.c \
+  "$igzip"/flatten_ll.c "$igzip"/encode_df.c "$igzip"/igzip_icf_body.c "$igzip"/huff_codes.c "$igzip"/igzip_inflate.c \
+  "$igzip"/proc_heap_base.c "$igzip"/igzip_base_aliases.c "$crc"/crc_base.c "$crc"/crc64_base.c "$crc"/crc_base_aliases.c
+zig cc -std=gnu11 -O2 -Wall -Wextra -Werror -c conformance/others.c -o "$out/others.o" \
+  -isystem "$rivals/zlib" -isystem "$rivals/libdeflate" -isystem "$rivals/isa-l/include" -isystem "$rivals/zopfli/src/zopfli"
+mkdir -p conformance/lib
+rm -f conformance/lib/libothers.a
+zig ar rcs conformance/lib/libothers.a "$out"/*.o

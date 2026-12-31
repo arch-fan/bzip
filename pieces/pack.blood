@@ -1,0 +1,256 @@
+/// A stream compressed by several threads while it comes: each one takes the next piece that nobody has taken, and what they make comes out one
+/// after another. The pieces are those of [[bzip.parallel.compress]], and so is what comes out.
+namespace bzip.pieces
+
+/// The most threads that [[std.tasks.run_workers]] has at once.
+const MOST_THREADS: u64 = 64
+
+/// A piece of the input, or what it compresses to.
+priv struct Piece {
+    bytes: Vec<u8>
+    is_last: bool
+    /// The checksum of the input, and how many bytes it had.
+    sum: u32
+    size: u64
+}
+
+/// What the threads share.
+priv struct Queue {
+    /// The pieces that nobody has taken yet, and which one the first of them is.
+    todo: Vec<Piece>
+    next: u64
+    /// What there is of each one from `first` on, which is the next one to come out.
+    made: Vec<Option<Piece>>
+    first: u64
+    /// Memory to use again: that of the pieces, and that of what they compress to.
+    spare: Vec<Vec<u8>>
+    spare_made: Vec<Vec<u8>>
+    /// Whether whoever gives the input waits for the first one.
+    is_awaited: bool
+    is_over: bool
+}
+
+struct PackDesk {
+    options: bzip.EncodeOptions
+    /// How many bytes each piece has.
+    piece: u64
+    threads: u64
+    queue: std.sync.Mutex<Queue>
+    /// It is rung for the threads to start, once for each piece, and for whoever gives the input to go on.
+    start: std.sync.Semaphore
+    bell: std.sync.Semaphore
+    ready: std.sync.Semaphore
+}
+
+fn PackDesk.new(options: bzip.EncodeOptions) -> PackDesk needs { std.tasks.Tasks } {
+    PackDesk {
+        options, piece: bzip.parallel.piece_size(options), threads: std.num.min(std.tasks.Tasks.width(), MOST_THREADS),
+        queue: std.sync.Mutex.new(Queue { todo: [], next: 0, made: [], first: 0, spare: [], spare_made: [], is_awaited: false, is_over: false }),
+        start: std.sync.Semaphore.new(0), bell: std.sync.Semaphore.new(0), ready: std.sync.Semaphore.new(0),
+    }
+}
+
+/// The threads, once there is something for them.
+fn PackDesk.run(desk: PackDesk) needs { std.tasks.Tasks } {
+    // One alone is given nothing, and where tasks run one after another, this one would wait for ever.
+    if desk.threads == 1 { return }
+    desk.start.acquire(1)
+    if desk.queue.with({ mut queue => queue.is_over }) { return }
+    let _ = std.tasks.run_workers(desk.threads) { (_) -> () => desk.work() }
+}
+
+/// Lets the threads go. What they have not compressed yet is lost.
+fn PackDesk.stop(desk: PackDesk) {
+    desk.queue.with { mut queue =>
+        queue.is_over = true
+        queue.todo.clear()
+    }
+    desk.start.release(1)
+    desk.bell.release(desk.threads)
+}
+
+fn PackDesk.close(move desk: PackDesk) {
+    let PackDesk { queue, .. } = move desk
+    let _ = std.sync.Mutex.into_inner(move queue)
+}
+
+/// Compresses pieces until there are no more.
+@inline(never)
+priv fn PackDesk.work(desk: PackDesk) {
+    let deflater = bzip.deflate.Deflater.new()
+    loop {
+        desk.bell.acquire(1)
+        let room: Vec<u8> = []
+        let (index, piece) = desk.queue.with({ mut queue =>
+            room = queue.spare_made.pop() ?? []
+            queue.next_piece()
+        }) ?? return
+        let made = pack(mut deflater, desk.options, piece, move room)
+        let is_awaited = desk.queue.with { mut queue =>
+            let Piece { bytes, .. } = move piece
+            queue.spare.push(move bytes)
+            queue.made[index - queue.first] = .Some(move made)
+            index == queue.first && std.mem.replace(mut queue.is_awaited, false)
+        }
+        if is_awaited { desk.ready.release(1) }
+    }
+}
+
+/// The first one that nobody has taken, and which one it is.
+priv fn Queue.next_piece(mut q: Queue) -> Option<(u64, Piece)> {
+    if q.todo.is_empty() { return .None }
+    let piece = q.todo.remove(0) ?? return .None
+    q.next += 1
+    .Some((q.next - 1, move piece))
+}
+
+/// What `piece` compresses to, up to a whole byte, in the memory of `out`.
+priv fn pack(mut deflater: bzip.deflate.Deflater, options: bzip.EncodeOptions, piece: Piece, move out: Vec<u8>) -> Piece {
+    out.clear()
+    let sum = bzip.frame.new_sum(options.format)
+    deflater.whole(options, piece.bytes, piece.is_last, mut sum, mut out)
+    Piece { bytes: move out, is_last: piece.is_last, sum: sum.value, size: piece.bytes.len() }
+}
+
+/// What whoever gives the input has.
+struct Packer {
+    desk: view PackDesk
+    /// The piece that is not whole yet. When it is, it waits for more, because the last one ends in another way.
+    own: Vec<u8>
+    /// How many pieces the threads have been given, and how many of them have come out.
+    sent: u64
+    given: u64
+    sum: bzip.inflate.Sum
+    size: u64
+    has_header: bool
+    /// To compress here, if there is only one thread or nothing for the others.
+    deflater: Vec<bzip.deflate.Deflater>
+    /// For level 0, which is all for this thread: to give it to the others and take it back is to copy it two times more.
+    raw: Vec<bzip.deflate.Stream>
+}
+
+fn Packer.new(desk: PackDesk) -> Packer {
+    Packer {
+        desk, own: [], sent: 0, given: 0, sum: bzip.frame.new_sum(desk.options.format), size: 0, has_header: false, deflater: [],
+        raw: if desk.options.level == 0 { [bzip.deflate.Stream.new(desk.options)] } else { [] },
+    }
+}
+
+fn Packer.push(mut p: Packer, chunk: [u8], mut out: Vec<u8>) {
+    if !p.raw.is_empty() {
+        p.start(mut out)
+        p.size += chunk.len()
+        p.raw[0].push(chunk, mut p.sum, mut out)
+        return
+    }
+    let at: u64 = 0
+    while at < chunk.len() {
+        if p.own.len() == p.desk.piece { p.send(mut out) }
+        let n = std.num.min(chunk.len() - at, p.desk.piece - p.own.len())
+        p.own.push_bytes(chunk[at..at + n])
+        at += n
+    }
+}
+
+fn Packer.flush(mut p: Packer, mut out: Vec<u8>) {
+    p.start(mut out)
+    if !p.raw.is_empty() { p.raw[0].flush(mut out) } else if !p.own.is_empty() { p.end_piece(false, mut out) }
+}
+
+fn Packer.finish(mut p: Packer, mut out: Vec<u8>) {
+    p.start(mut out)
+    if !p.raw.is_empty() { p.raw[0].finish(mut out) } else { p.end_piece(true, mut out) }
+    bzip.frame.write_trailer(p.desk.options.format, p.sum.value, p.size, mut out)
+}
+
+/// The header comes out with the first bytes.
+priv fn Packer.start(mut p: Packer, mut out: Vec<u8>) {
+    if !p.has_header { bzip.frame.write_header(p.desk.options, mut out) }
+    p.has_header = true
+}
+
+/// Gives a whole piece to the threads, or compresses it if there is only one, and appends what is ready.
+///
+/// With twice as many pieces as threads, those of the slow cores do not stop the fast ones.
+priv fn Packer.send(mut p: Packer, mut out: Vec<u8>) {
+    p.start(mut out)
+    if p.desk.threads == 1 { return p.pack_here(false, mut out) }
+    p.give(false)
+    p.take(2 * p.desk.threads, mut out)
+}
+
+/// Compresses what is left of the input, and waits for all of it. By itself, no other thread has to know.
+priv fn Packer.end_piece(mut p: Packer, is_last: bool, mut out: Vec<u8>) {
+    if p.sent == p.given { return p.pack_here(is_last, mut out) }
+    p.give(is_last)
+    p.take(0, mut out)
+}
+
+/// Puts the piece in the queue.
+priv fn Packer.give(mut p: Packer, is_last: bool) {
+    let own = std.mem.replace(mut p.own, [])
+    let desk = p.desk
+    let piece = desk.piece
+    desk.queue.with { mut queue =>
+        let next = queue.spare.pop() ?? Vec.with_capacity(piece)
+        queue.todo.push(Piece { bytes: std.mem.replace(mut own, move next), is_last, sum: 0, size: 0 })
+        queue.made.push(.None)
+        // All that it can take, so that nobody else has to ask for more: the allocator of the system keeps apart what each thread asks for, and gives
+        // little of it back.
+        if queue.spare_made.len() < queue.todo.len() {
+            queue.spare_made.push(Vec.with_capacity(bzip.compress_bound(piece, .Deflate)))
+        }
+    }
+    own.clear()
+    p.own = move own
+    if p.sent == 0 { p.desk.start.release(1) }
+    p.desk.bell.release(1)
+    p.sent += 1
+}
+
+/// Appends what is ready, and waits while there are more than `most` pieces that have not come out.
+priv fn Packer.take(mut p: Packer, most: u64, mut out: Vec<u8>) {
+    loop {
+        let has_to_wait = p.sent - p.given > most
+        let made: Option<Piece> = p.desk.queue.with { mut queue =>
+            let is_ready = queue.made.len() > 0 && queue.made[0].is_some()
+            if !is_ready { queue.is_awaited = has_to_wait }
+            if is_ready {
+                queue.first += 1
+                queue.made.remove(0) ?? Option.None
+            } else { Option.None }
+        }
+        if move made is .Some(piece) {
+            p.given += 1
+            p.append(piece.sum, piece.size)
+            let Piece { bytes, .. } = move piece
+            hand_over(mut bytes, mut out)
+            p.desk.queue.with { mut queue => queue.spare_made.push(move bytes) }
+        } else {
+            if !has_to_wait { return }
+            p.desk.ready.acquire(1)
+        }
+    }
+}
+
+/// Compresses the piece in this thread.
+@inline(never)
+priv fn Packer.pack_here(mut p: Packer, is_last: bool, mut out: Vec<u8>) {
+    if p.deflater.is_empty() { p.deflater.push(bzip.deflate.Deflater.new()) }
+    let sum = bzip.frame.new_sum(p.desk.options.format)
+    let deflater = p.deflater.view_of_mut()
+    deflater[0].whole(p.desk.options, p.own, is_last, mut sum, mut out)
+    p.append(sum.value, p.own.len())
+    p.own.clear()
+}
+
+/// Counts `size` more bytes with that checksum.
+priv fn Packer.append(mut p: Packer, sum: u32, size: u64) {
+    p.sum.append(sum, size)
+    p.size += size
+}
+
+/// Appends `bytes` to `out`. If there is nothing in it, they change their memory instead, but not for a larger one: it would be kept for ever.
+fn hand_over(mut bytes: Vec<u8>, mut out: Vec<u8>) {
+    if out.is_empty() && out.cap() <= bytes.cap() { std.mem.swap(mut bytes, mut out) } else { out.push_bytes(bytes) }
+}

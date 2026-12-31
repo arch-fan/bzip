@@ -1,0 +1,27 @@
+#!/bin/sh
+# Measures what takes the longest, which are the levels of Zopfli and ECT that try many times, with the large files, and leaves it in
+# target/compare/apart-{fast,slow}.txt. It is most of the hours that measuring everything takes, and stays the same when only this library
+# changes, so tools/compare does not measure again what is there, while those programs and those files are the same.
+#   compare-apart             on a core of each kind, reserved for it (tools/reserve-core), both at once
+#   compare-apart fast|slow   only on that one
+set -eu
+cd "$(dirname "$0")/.."
+export LC_ALL=C
+if [ $# = 0 ]; then
+  tools/compare-apart fast & fast=$!
+  tools/compare-apart slow & slow=$!
+  failed=0
+  wait "$fast" || failed=1
+  wait "$slow" || failed=1
+  exit "$failed"
+fi
+core=$(tools/reserve-core --both "$1" $$) || { echo "compare-apart: nothing was measured" >&2; exit 1; }
+out=target/compare/apart-$1
+: >"$out.txt"
+sha256sum target/compare/bin/ect target/compare/bin/zopfli target/corpus/large/* >"$out.sums"
+# The same call as in compare/measure.blood, once, as with everything that takes more than some seconds.
+for row in "ect 6" "ect 7" "ect 8" "ect 9" "zopfli 5" "zopfli 15"; do
+  who=${row% *} level=${row#* }
+  measured=$(taskset -c "$core" "target/compare/bin/$who" "$level" 1 100 target/corpus/large/*)
+  echo "large $row $measured" | tee -a "$out.txt"
+done

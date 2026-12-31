@@ -1,0 +1,14 @@
+/// Tests of `bzip` against other libraries: zlib, libdeflate, ISA-L and Zopfli open what it writes, and it opens what they write.
+///
+/// It is a package apart because it calls C, reads files and starts processes: `bzip` has no capabilities, and whoever installs it gets none of
+/// this. `mise run conformance` runs it.
+Package {
+    name: "conformance"
+    entry: "conformance.main"
+    caps: [.Env, .Fs, .Process, .Scheduler, .Stdio]
+    deps: [Dep { name: "bzip", source: .Path { path: ".." } }]
+    ffi: Ffi {
+        symbols: ["others_*"]
+        common: Link { lib_dirs: ["lib"], libs: ["others"] }
+    }
+}

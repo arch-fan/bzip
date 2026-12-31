@@ -1,0 +1,115 @@
+/// Blocks without copies: each byte only has its own word, shorter or longer. Nothing is looked for.
+namespace bzip.deflate
+
+/// How many bytes are looked at at a time, to decide whether they go in the same block as those before.
+priv const PIECE_OF_BYTES: u64 = 16384
+/// The longest word: four of them fit in 64 bits with the bits that wait for a whole byte.
+priv const LONGEST_OF_FOUR: u64 = 14
+/// How much a block has to save to be apart, in bits.
+priv const LEAST_SAVED: f32 = 60.0
+
+/// Writes blocks with the bytes of `data`, which are less than 2^22, and the end of all if it `is_last`.
+fn Pen.bytes(mut p: Pen, data: [u8], is_last: bool, mut out: Vec<u8>) {
+    let from: u64 = 0
+    let to = std.num.min(data.len(), PIECE_OF_BYTES)
+    let counts = counts_of_bytes(data[0..to])
+    let cost = cost_of(counts, LEAST_SAVED)
+    while to < data.len() {
+        let end = std.num.min(to + PIECE_OF_BYTES, data.len())
+        let next = counts_of_bytes(data[to..end])
+        let next_cost = cost_of(next, LEAST_SAVED)
+        let both = counts
+        add(mut both, next)
+        let both_cost = cost_of(both, LEAST_SAVED)
+        if both_cost <= cost + next_cost {
+            counts = both
+            cost = both_cost
+        } else {
+            p.block_of_bytes(data[from..to], counts, false, mut out)
+            from = to
+            counts = next
+            cost = next_cost
+        }
+        to = end
+    }
+    p.block_of_bytes(data[from..], counts, is_last, mut out)
+}
+
+/// How many times each byte comes up.
+@inline(never)
+@overflow(wrap)
+priv fn counts_of_bytes(data: [u8]) -> [u32; 320] {
+    // Four that take turns, for one that is as the one before not to wait for it.
+    let all = [[0u32; 256]; 4]
+    let i: u64 = 0
+    while i + 8 <= data.len() {
+        let eight = std.bytes.load_u64_le(data, i)
+        all[0][eight & 255] += 1
+        all[1][eight >> 8 & 255] += 1
+        all[2][eight >> 16 & 255] += 1
+        all[3][eight >> 24 & 255] += 1
+        all[0][eight >> 32 & 255] += 1
+        all[1][eight >> 40 & 255] += 1
+        all[2][eight >> 48 & 255] += 1
+        all[3][eight >> 56] += 1
+        i += 8
+    }
+    while i < data.len() {
+        all[0][data[i].to_u64()] += 1
+        i += 1
+    }
+    let counts = [0u32; 320]
+    for k in 0..256u64 { counts[k] = all[0][k] + all[1][k] + all[2][k] + all[3][k] }
+    counts
+}
+
+/// Writes a block with those bytes, which come up `counts` times each, in the way that takes the least.
+priv fn Pen.block_of_bytes(mut p: Pen, data: [u8], counts: [u32; 320], is_last: bool, mut out: Vec<u8>) {
+    let words = p.start(counts, LONGEST_OF_FOUR, data, data.len(), is_last, mut out)
+    let dst = out.view_of_mut()
+    match words {
+        .None => return
+        .Own => write_bytes(data, p.codes.lengths, p.codes.words, mut p.writer, mut dst)
+        .Known => write_bytes(data, KNOWN_LENGTHS, KNOWN_WORDS, mut p.writer, mut dst)
+    }
+    let at = p.writer.at
+    out.truncate(at)
+}
+
+/// Writes `data`, and the end of the block.
+@inline(never)
+@overflow(wrap)
+priv fn write_bytes(data: [u8], lengths: [u8; 320], words: [u16; 320], mut w: Writer, mut dst: [u8]) {
+    // The word of each byte, in the highest bits, and how many it has. To put one after others is to move those down by as many.
+    let table = [0u64; 256]
+    for i in 0..256u64 { table[i] = words[i].to_u64() << (64 - lengths[i].to_u64()) | lengths[i].to_u64() }
+    let waiting = w.waiting
+    let count = w.count
+    let at = w.at
+    let i: u64 = 0
+    while i + 4 <= data.len() {
+        let four = std.bytes.load_u32_le(data, i)
+        let a = table[(four & 255).to_u64()]
+        let b = table[(four >> 8 & 255).to_u64()]
+        let c = table[(four >> 16 & 255).to_u64()]
+        let d = table[(four >> 24).to_u64()]
+        let all = ((a >> b | b) >> c | c) >> d | d
+        // Above, the sum of the words; below, how many bits they are.
+        let bits = a + b + c + d & 63
+        waiting |= all >> 0 - bits << count
+        count += bits
+        std.bytes.store_u64_le_slice(mut dst, at, waiting)
+        at += count >> 3
+        waiting >>= count & 56
+        count &= 7
+        i += 4
+    }
+    w.waiting = waiting
+    w.count = count
+    w.at = at
+    while i < data.len() {
+        w.put(mut dst, words[data[i].to_u64()].to_u64(), lengths[data[i].to_u64()].to_u64())
+        i += 1
+    }
+    w.put(mut dst, words[END].to_u64(), lengths[END].to_u64())
+}

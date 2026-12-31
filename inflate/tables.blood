@@ -1,0 +1,491 @@
+/// The tables that say what the next bits of a block are.
+///
+/// That one lookup says a whole copy, length and distance, and that what the next lookup waits for is in a small table
+/// apart, is from the decoder of Blood's standard library: see LICENSE.std. That a table is made doubling it for each
+/// bit more is from libdeflate: see LICENSE.libdeflate.
+namespace bzip.inflate
+
+/// A lookup finds two things. One is how many bits it takes, a byte: that is what the next lookup waits for, so these bytes
+/// are together and apart from the rest. The other is a step, 4 bytes: up to two literals and, after them, a copy of up to 32
+/// bytes, with
+///
+/// - at 0, the first literal;
+/// - at 1, the second one or, if there is a copy, its distance: a place in [[Tables.table]], from [[FARS]] on;
+/// - at 2, how many of its bits are before the extra ones and, from 64 up, how many literals;
+/// - at 3, how many bytes it makes.
+///
+/// A length whose distance didn't fit is a step apart, a [[LONE]] one: the length is at 0 without its extra bits, in 2 bytes. The
+/// distances that are looked up after it are the same.
+priv const SECOND: u64 = 1
+priv const BEFORE: u64 = 2
+priv const SIZE: u64 = 3
+/// How many bytes a step takes.
+priv const STEP: u64 = 4
+
+/// The distances of the steps are counted from so many bytes after the first literal, where nothing is written yet.
+const AHEAD: u64 = 64
+/// The distance of a step without a copy, which reads as if it had one: far enough not to find what has just been written, which is slow.
+const NOWHERE: u64 = AHEAD + 128
+/// The longest copy of a step.
+priv const AT_ONCE: u64 = 32
+
+/// The second bytes of a step that say a distance: this many and its symbol, and 30 more if there is a literal before the copy. A
+/// second literal like them reads something from farther than it needs to, so they are where there are few of them.
+priv const FARS: u64 = 192
+
+/// Added to the bits that a length alone takes.
+priv const LONE: u64 = 64
+/// Instead of the bits: none of this. It is a longer code or nothing. Or, added to its bits, the end of the block.
+priv const OTHER: u64 = 128
+
+/// How many bits are looked up of a distance, if of the rest there are `bits`.
+@inline(always)
+@overflow(wrap)
+priv fn far_bits(bits: u64) -> u64 { if bits > 11 { 9 } else { bits - 2 } }
+
+/// Where each part of a table of `bits` is. First, 2 bytes for each second byte of a step: the distance of its copy, as [[AHEAD]]
+/// says, without the extra bits. Then, the bytes that say how many bits each lookup takes, those of each one of a distance, and the steps of both.
+priv const TAKES: u64 = 512
+
+@inline(always)
+@overflow(wrap)
+priv fn fars_at(bits: u64) -> u64 { TAKES + (1 << bits) }
+
+@inline(always)
+@overflow(wrap)
+priv fn steps_at(bits: u64) -> u64 { fars_at(bits) + (1 << far_bits(bits)) }
+
+@inline(always)
+@overflow(wrap)
+priv fn far_steps_at(bits: u64) -> u64 { steps_at(bits) + (STEP << bits) }
+
+/// How many bytes the table takes.
+@inline(always)
+@overflow(wrap)
+priv fn table_size(bits: u64) -> u64 { far_steps_at(bits) + (STEP << far_bits(bits)) }
+
+const LENGTH_BASE: [u16; 29] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258]
+const LENGTH_EXTRA: [u8; 29] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]
+const FAR_BASE: [u16; 30] = [
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145,
+    8193, 12289, 16385, 24577,
+]
+const FAR_EXTRA: [u8; 30] = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13]
+
+/// A code: its symbols in order, those of fewer bits first.
+struct Code {
+    /// The first one that has more bits than each number of them, with zeros after it up to 16.
+    ends: [u32; 16]
+    /// What to add to a code of each number of bits to have its place in `sorted`.
+    places: [u32; 16]
+    /// Those of each length start here.
+    starts: [u16; 17]
+    sorted: [u16; 512]
+    /// The code of each one of `sorted`, as it is read: from its lowest bit up.
+    words: [u16; 512]
+}
+
+priv fn reversed() -> [u8; 256] {
+    let all = [0u8; 256]
+    for i in 0..256u64 { all[i] = (i.reverse_bits() >> 56).to_u8() }
+    all
+}
+
+/// Each byte with its bits in the other order.
+const REVERSED: [u8; 256] = reversed()
+
+fn Code.new() -> Code { Code { ends: [0; 16], places: [0; 16], starts: [0; 17], sorted: [0; 512], words: [0; 512] } }
+
+/// Whether these lengths make a code: a complete one, or that of one symbol, which takes one bit, or of none if `none`.
+@overflow(wrap)
+fn Code.set(mut c: Code, lengths: [u8], none: bool) -> bool {
+    if lengths.len() > 288 { return false }
+    let all = [0u8; 288]
+    let _ = std.slice.copy_from(mut all, lengths)
+    let groups = (lengths.len() + 31) >> 5
+    // For each length, the place of the next symbol times 65536, plus its code.
+    let next = [0u32; 16]
+    let place: u32 = 0
+    let code: u32 = 0
+    let left: u32 = 1 << 15
+    for bits in 1..16u64 {
+        let which = std.simd.u8x32.splat(bits.to_u8())
+        let count: u32 = 0
+        for i in 0..groups { count += (std.simd.u8x32.load(all, i * 32) == which).bitmask().popcount() }
+        code <<= 1
+        next[bits] = place << 16 | code
+        c.starts[bits] = place.to_u16()
+        c.places[bits] = place - code
+        code += count
+        c.ends[bits] = code << (16 - bits).to_u32()
+        place += count
+        let taken = count << (15 - bits).to_u32()
+        if taken > left { return false }
+        left -= taken
+    }
+    c.starts[16] = place.to_u16()
+    if left > 0 && !(place == 1 && c.starts[2] == 1) && !(place == 0 && none) { return false }
+    for i in 0..groups {
+        let some = (std.simd.u8x32.load(all, i * 32) != std.simd.u8x32.splat(0)).bitmask()
+        while some != 0 {
+            let symbol = i * 32 + some.trailing_zeros().to_u64()
+            some &= some - 1
+            let bits = all[symbol].to_u64() & 15
+            let n = next[bits]
+            next[bits] = n + 0x10001
+            let to = (n >> 16).to_u64() & 511
+            c.sorted[to] = symbol.to_u16()
+            let word = REVERSED[(n & 255).to_u64()].to_u32() << 8 | REVERSED[(n >> 8 & 255).to_u64()].to_u32()
+            c.words[to] = (word >> (16 - bits.to_u32())).to_u16()
+        }
+    }
+    true
+}
+
+/// The symbol that `word` starts with and how many bits it takes, or none if it isn't one.
+@inline(never)
+@overflow(wrap)
+fn Code.find(c: Code, word: u64) -> Option<(u64, u64)> {
+    let code = REVERSED[word & 255].to_u32() << 8 | REVERSED[word >> 8 & 255].to_u32()
+    let bits: u32 = 1
+    for i in 1..16u64 { bits += if code >= c.ends[i] { 1 } else { 0 } }
+    if bits > 15 { return .None }
+    .Some((c.sorted[(c.places[bits.to_u64()] + (code >> (16 - bits))).to_u64() & 511].to_u64(), bits.to_u64()))
+}
+
+/// The tables of a block.
+struct Tables {
+    literals: Code
+    fars: Code
+    table: Vec<u8>
+    seconds: Seconds
+    /// How many bits are looked up at once.
+    bits: u64 = 0
+    /// Whether they are those of the fixed codes already.
+    fixed: bool = false
+}
+
+fn Tables.new() -> Tables {
+    let table: Vec<u8> = Vec.filled(table_size(9), 0)
+    for i in 0..256u64 {
+        let far = if i >= FARS && i < FARS + 60 { FAR_BASE[(i - FARS) % 30].to_u64() - (i - FARS) / 30 + AHEAD } else { NOWHERE }
+        std.bytes.store_u16_le_slice(mut table, i * 2, far.to_u16())
+    }
+    Tables { literals: Code.new(), fars: Code.new(), table, seconds: Seconds.new() }
+}
+
+/// Makes [[NOWHERE]] another one, or that again. At the start of the output there is nothing so far, and 0 reads ahead: only there, because what
+/// is not written yet may take long to come.
+fn Tables.set_nowhere(mut t: Tables, far: u64) {
+    if std.bytes.load_u16_le(t.table, 0).to_u64() == far { return }
+    for i in 0..256u64 { if i < FARS || i >= FARS + 60 { std.bytes.store_u16_le_slice(mut t.table, i * 2, far.to_u16()) } }
+}
+
+/// What can follow a literal in the same lookup: another one, or a copy. In order of how many bits they take.
+struct Seconds {
+    count: u64
+    /// Those of each number of bits start here.
+    starts: [u16; 17]
+    words: [u16; 1024]
+    takes: [u8; 1024]
+    steps: [u32; 1024]
+}
+
+fn Seconds.new() -> Seconds { Seconds { count: 0, starts: [0; 17], words: [0; 1024], takes: [0; 1024], steps: [0; 1024] } }
+
+@inline(always)
+@overflow(wrap)
+priv fn Seconds.add(mut s: Seconds, word: u64, takes: u64, step: u32) {
+    if s.count >= 1024 { return }
+    s.words[s.count] = word.to_u16()
+    s.takes[s.count] = takes.to_u8()
+    s.steps[s.count] = step
+    s.count += 1
+}
+
+/// The lengths of up to 32, in groups by how many bits they take with the extra ones, which are part of the word here.
+struct Short {
+    counts: [u8; 16]
+    words: [[u16; 32]; 16]
+    lengths: [[u8; 32]; 16]
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn step_of(before: u64, first: u64, second: u64, count: u64, size: u64) -> u32 {
+    (first | second << 8 | before << 16 | count << 22 | size << 24).to_u32()
+}
+
+/// A length or a distance by itself.
+@inline(always)
+@overflow(wrap)
+priv fn lone_of(before: u64, base: u64) -> u32 { (base | before << 16).to_u32() }
+
+@inline(always)
+@overflow(wrap)
+priv fn put(mut table: [u8], bits: u64, word: u64, takes: u64, step: u32) {
+    let at = low(word, bits)
+    table[TAKES + at] = takes.to_u8()
+    std.bytes.store_u32_le_slice(mut table, steps_at(bits) + at * STEP, step)
+}
+
+/// Copies the first `size` entries after themselves. Each size is apart, for the compiler to see where it ends.
+@inline(never)
+priv fn double(mut table: [u8], takes: u64, steps: u64, size: u64) {
+    match size {
+        1 => double_by(mut table, takes, steps, 1)
+        2 => double_by(mut table, takes, steps, 2)
+        4 => double_by(mut table, takes, steps, 4)
+        8 => double_by(mut table, takes, steps, 8)
+        16 => double_by(mut table, takes, steps, 16)
+        32 => double_by(mut table, takes, steps, 32)
+        64 => double_by(mut table, takes, steps, 64)
+        128 => double_by(mut table, takes, steps, 128)
+        256 => double_by(mut table, takes, steps, 256)
+        512 => double_by(mut table, takes, steps, 512)
+        1024 => double_by(mut table, takes, steps, 1024)
+        _ => double_by(mut table, takes, steps, 2048)
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn double_by(mut table: [u8], takes: u64, steps: u64, size: u64) {
+    if size < 32 {
+        for i in 0..size {
+            table[takes + size + i] = table[takes + i]
+            std.bytes.store_u32_le_slice(mut table, steps + (size + i) * STEP, std.bytes.load_u32_le(table, steps + i * STEP))
+        }
+        return
+    }
+    for i in 0..size / 32 { std.simd.u8x32.store(std.simd.u8x32.load(table, takes + i * 32), mut table, takes + size + i * 32) }
+    for i in 0..size / 8 { std.simd.u8x32.store(std.simd.u8x32.load(table, steps + i * 32), mut table, steps + size * STEP + i * 32) }
+}
+
+/// The part of the table for the distances.
+@inline(never)
+@overflow(wrap)
+priv fn fill_fars<B: Bits>(f: Code, mut table: [u8]) {
+    let bits = B.count()
+    if bits > 12 || table.len() < table_size(bits) { return }
+    let takes = fars_at(bits)
+    let steps = far_steps_at(bits)
+    table[takes] = OTHER.to_u8()
+    for n in 1..far_bits(bits) + 1 {
+        double(mut table, takes, steps, 1 << (n - 1))
+        for k in f.starts[n].to_u64()..f.starts[n + 1].to_u64() {
+            let s = f.sorted[k].to_u64()
+            if s < 30 {
+                let at = low(f.words[k].to_u64(), far_bits(bits))
+                table[takes + at] = (n + FAR_EXTRA[s].to_u64()).to_u8()
+                std.bytes.store_u32_le_slice(mut table, steps + at * STEP, lone_of(n, FAR_BASE[s].to_u64()))
+            }
+        }
+    }
+}
+
+/// Makes the table for the codes, which looks up `bits` at once: from 9 to 12.
+fn Tables.fill(mut t: Tables, bits: u64) {
+    match bits {
+        12 => t.fill_by<Twelve>()
+        11 => t.fill_by<Eleven>()
+        10 => t.fill_by<Ten>()
+        _ => t.fill_by<Nine>()
+    }
+}
+
+priv fn Tables.fill_by<B: Bits>(mut t: Tables) {
+    t.bits = B.count()
+    if t.table.len() < table_size(t.bits) { t.table.resize_u8(table_size(t.bits), 0) }
+    fill_fars<B>(t.fars, mut t.table)
+    fill_main<B>(t.literals, t.fars, mut t.table, mut t.seconds)
+}
+
+/// Makes the tables for the fixed codes, which are always the same.
+fn Tables.set_fixed(mut t: Tables) {
+    if t.fixed { return }
+    let _ = t.literals.set(FIXED_LENGTHS, false)
+    let _ = t.fars.set([5u8; 32], false)
+    t.bits = 12
+    let end = TAKES + FIXED.len()
+    if t.table.len() < end { t.table.resize_u8(end, 0) }
+    let _ = std.slice.copy_from(mut t.table[TAKES..end], FIXED)
+    t.fixed = true
+}
+
+priv fn fixed_lengths() -> [u8; 288] {
+    let all = [8u8; 288]
+    for i in 144..256u64 { all[i] = 9 }
+    for i in 256..280u64 { all[i] = 7 }
+    all
+}
+priv const FIXED_LENGTHS: [u8; 288] = fixed_lengths()
+
+/// All that [[Tables.fill]] would make for them with 12 bits, where a short length fits with its distance. To copy it takes much less than to
+/// make it, and most blocks with these codes are short.
+priv const FIXED: [u8; 23040] = fixed_table()
+
+@overflow(wrap)
+priv fn fixed_table() -> [u8; 23040] {
+    let all = [0u8; 23040]
+    for word in 0..4096u64 {
+        let (takes, step) = fixed_step(word)
+        all[word] = takes.to_u8()
+        for i in 0..4u64 { all[steps_at(12) - TAKES + word * STEP + i] = (step.to_u64() >> i * 8 & 255).to_u8() }
+    }
+    for word in 0..512u64 {
+        let far = word.reverse_bits() >> 59
+        let (takes, step) = if far < 30 { (5 + FAR_EXTRA[far].to_u64(), lone_of(5, FAR_BASE[far].to_u64())) } else { (OTHER, 0u32) }
+        all[fars_at(12) - TAKES + word] = takes.to_u8()
+        for i in 0..4u64 { all[far_steps_at(12) - TAKES + word * STEP + i] = (step.to_u64() >> i * 8 & 255).to_u8() }
+    }
+    all
+}
+
+/// What the 12 bits of `word` are with them: how many they take, as the table says it, and the step.
+@overflow(wrap)
+priv fn fixed_step(word: u64) -> (u64, u32) {
+    let (symbol, n) = fixed_symbol(word)
+    if symbol < 256 { return (n, step_of(n, symbol, 0, 1, 1)) }
+    if symbol == 256 { return (OTHER + n, 0) }
+    if symbol > 285 { return (OTHER, 0) }
+    let (run, takes) = (LENGTH_BASE[symbol - 257].to_u64(), n + LENGTH_EXTRA[symbol - 257].to_u64())
+    let far = (word >> 7).reverse_bits() >> 59
+    if takes == 7 && far < 30 && FAR_BASE[far].to_u64() >= run { return (12 + FAR_EXTRA[far].to_u64(), step_of(12, 0, FARS + far, 0, run)) }
+    (LONE + takes, lone_of(n, run))
+}
+
+/// The symbol that `word` starts with, and how many bits it takes: 7 the end of the block and some lengths, 8 the other ones and some
+/// literals, and 9 the rest.
+@overflow(wrap)
+priv fn fixed_symbol(word: u64) -> (u64, u64) {
+    let code = word.reverse_bits() >> 55
+    if code < 96 { return (256 + (code >> 2), 7) }
+    if code < 384 { return ((code >> 1) - 48, 8) }
+    if code < 400 { return (88 + (code >> 1), 8) }
+    (code - 256, 9)
+}
+
+/// How many bits a table looks up at once. The loops are compiled once for each number, as functions of their own, for the compiler to know
+/// where everything is. If it were an argument, of a function that goes inside another one for each number, all that it calls would be one level
+/// deeper, and Blood only takes a few functions of the second level from one part of the program to another one: how fast this is would hang on
+/// what else there is in the program.
+trait Bits {
+    fn count() -> u64
+}
+
+@derive(Copy)
+struct Nine {}
+@derive(Copy)
+struct Ten {}
+@derive(Copy)
+struct Eleven {}
+@derive(Copy)
+struct Twelve {}
+
+impl Bits for Nine {
+    @inline(always)
+    fn count() -> u64 { 9 }
+}
+impl Bits for Ten {
+    @inline(always)
+    fn count() -> u64 { 10 }
+}
+impl Bits for Eleven {
+    @inline(always)
+    fn count() -> u64 { 11 }
+}
+impl Bits for Twelve {
+    @inline(always)
+    fn count() -> u64 { 12 }
+}
+
+/// The part for the literals and the lengths.
+@inline(never)
+@overflow(wrap)
+priv fn fill_main<B: Bits>(c: Code, f: Code, mut table: [u8], mut seconds: Seconds) {
+    let bits = B.count()
+    if bits > 12 || table.len() < table_size(bits) { return }
+    let short = Short { counts: [0; 16], words: [[0; 32]; 16], lengths: [[0; 32]; 16] }
+    // Where the literals of each number of bits end.
+    let ends = [0u16; 16]
+    let least: u64 = 16
+    seconds.count = 0
+    table[TAKES] = OTHER.to_u8()
+    for n in 1..bits + 1 {
+        double(mut table, TAKES, steps_at(bits), 1 << (n - 1))
+        seconds.starts[n] = seconds.count.to_u16()
+        // The symbols of so many bits: first the literals.
+        let k = c.starts[n].to_u64()
+        let end = c.starts[n + 1].to_u64()
+        if k < end && c.sorted[k] < 256 && least == 16 { least = n }
+        while k < end && c.sorted[k] < 256 {
+            let s = c.sorted[k].to_u64()
+            let word = c.words[k].to_u64()
+            put(mut table, bits, word, n, step_of(n, s, 0, 1, 1))
+            if n + least <= bits { seconds.add(word, n, step_of(n, 0, s, 1, 1)) }
+            k += 1
+        }
+        ends[n] = k.to_u16()
+        while k < end {
+            let s = c.sorted[k].to_u64()
+            let word = c.words[k].to_u64()
+            if s > 256 && s < 286 {
+                let extra = LENGTH_EXTRA[s - 257].to_u64()
+                let base = LENGTH_BASE[s - 257].to_u64()
+                put(mut table, bits, word, LONE + n + extra, lone_of(n, base))
+                let with = n + extra
+                if with < bits && base <= AT_ONCE {
+                    let at = short.counts[with].to_u64()
+                    for x in 0..1u64 << extra {
+                        if base + x > AT_ONCE || at > 31 { break }
+                        short.words[with][at] = (word | x << n).to_u16()
+                        short.lengths[with][at] = (base + x).to_u8()
+                        at += 1
+                    }
+                    short.counts[with] = at.to_u8()
+                }
+            } else {
+                table[TAKES + low(word, bits)] = (if s == 256 { OTHER + n } else { OTHER }).to_u8()
+            }
+            k += 1
+        }
+        // Lengths with their distances.
+        for with in 1..n {
+            let count = short.counts[with].to_u64()
+            let d = n - with
+            let to = f.starts[d + 1].to_u64()
+            if count == 0 || f.starts[d].to_u64() == to { continue }
+            for i in 0..count {
+                let run = short.lengths[with][i].to_u64()
+                let word = short.words[with][i].to_u64()
+                for l in f.starts[d].to_u64()..to {
+                    let s = f.sorted[l].to_u64()
+                    if s > 29 || FAR_BASE[s].to_u64() < run { continue }
+                    let both = word | f.words[l].to_u64() << with
+                    let takes = n + FAR_EXTRA[s].to_u64()
+                    let step = step_of(n, 0, FARS + s, 0, run)
+                    put(mut table, bits, both, takes, step)
+                    if n + least <= bits { seconds.add(both, takes, step) }
+                }
+            }
+        }
+        seconds.starts[n + 1] = seconds.count.to_u16()
+        // A literal and what follows it.
+        for a in least..n {
+            let from = seconds.starts[n - a].to_u64()
+            let to = seconds.starts[n - a + 1].to_u64()
+            let first = c.starts[a].to_u64()
+            let last = ends[a].to_u64()
+            if from == to || first == last { continue }
+            for i in from..to {
+                let word = seconds.words[i].to_u64() << a
+                let takes = seconds.takes[i].to_u64() + a
+                // A copy with a literal before has other distances.
+                let is_copy = seconds.steps[i] >> 22 & 3 == 0
+                let step = seconds.steps[i] + step_of(a, 0, if is_copy { 30 } else { 0 }, 1, 1)
+                for k in first..last { put(mut table, bits, word | c.words[k].to_u64(), takes, step + c.sorted[k].to_u32()) }
+            }
+        }
+    }
+}

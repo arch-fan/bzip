@@ -1,0 +1,83 @@
+#!/bin/sh
+# Downloads the files that this library is measured and tested with, and leaves them in target/corpus:
+#   small    the files of a web page, of 1 to 20 KB: up to 8 of each package of npm
+#   medium   others of the same packages, up to 3 of each one and 1 MB, and those of the Canterbury and Calgary corpora over 20 KB
+#   edge     the artificial ones of Canterbury
+#   large    the Silesia corpus, of 5 to 51 MB each one: only with `corpus large`
+# Which ones of each package are taken is by their SHA-256, so nobody chooses them. None of these packages is one of those that the codes
+# in deflate/ready.blood come from. Does nothing with what is already there.
+set -eu
+root=$(cd "$(dirname "$0")/.." && pwd)
+to=$root/target/corpus
+mkdir -p "$to/download"
+
+# download NAME SHA256 ADDRESS
+download() {
+  file=$to/download/$1
+  if [ ! -e "$file" ]; then
+    curl --fail --silent --show-error --location --retry 3 --output "$file.part" "$3"
+    mv "$file.part" "$file"
+  fi
+  printf '%s  %s\n' "$2" "$file" | sha256sum --check --quiet
+}
+
+# choose SET MOST LEAST LARGEST NAME DIR TYPES: the first MOST files of DIR of those types and sizes, by their sums.
+choose() {
+  find "$6" -type f -size "+$(($3 - 1))c" -size "-$(($4 + 1))c" | grep -E "\.($7)$" | tr '\n' '\0' | xargs -0 -r sha256sum | LC_ALL=C sort \
+    | awk '!seen[$1]++' | head -n "$2" | while read -r _ path; do cp "$path" "$to/$1/$5-$(basename "$path")"; done
+}
+
+if [ ! -e "$to/.small" ]; then
+  rm -rf "$to/small" "$to/medium" "$to/edge"
+  mkdir -p "$to/small" "$to/medium" "$to/edge"
+  while read -r name version sum; do
+    download "$name-$version.tgz" "$sum" "https://registry.npmjs.org/$name/-/$name-$version.tgz"
+    package=$to/package
+    rm -rf "$package"
+    mkdir "$package"
+    tar -xzf "$to/download/$name-$version.tgz" -C "$package"
+    choose small 8 1000 20000 "$name" "$package" 'js|mjs|cjs|css|svg|json|html|ts'
+    choose medium 3 20001 1048576 "$name" "$package" 'js|mjs|cjs|css|svg|json|html'
+    rm -rf "$package"
+  done <<'END'
+animate.css 4.1.1 c51565d3706f687a14b5d919a9743a2feb45d7b7915823d67e6a3ab30759fa75
+backbone 1.6.0 6e0001cd0ee3ec26622497333c7ca03fb7217241f0dffbc2eea7f3ee33aa7d3c
+bulma 1.0.2 3c14c39cb7d8b0f92f1fe8979f58d7d6425006f1000e70a61743fdadd419a5dd
+chart.js 4.4.6 549de9d0d8d33b75cac139721c90b894927493e959ae931f85fe8dfe801959cb
+dayjs 1.11.13 be0396c0f91583421b68f9a034227fb552eb87d93e59add775d533a65f70e47e
+feather-icons 4.29.2 28b6cad56600feee25c53051d65326621f2675d30d6f3d9bd3175f6117f84476
+highlight.js 11.10.0 ed5e3edeaf050ac503686cc1950046738ba02d102a845c38ca6f8868a56aea9f
+ionicons 7.4.0 bf6c7b823ca6b5b75c0fe733c16610b726f68fb70d0b20cd5a3b5cecefadde5c
+leaflet 1.9.4 84c65a256e50657896f54c33bd857b6849ebe94c817803be818bf32a3dde0b77
+mime-db 1.53.0 569c499941a9bfad202c078a22f6fbc5d1844e60d21b145fd97e866d15f91b63
+preact 10.24.3 d8f5d1d6bb058659079b26044ff532a77eb7060b9ae001faef80257891151880
+rxjs 7.8.1 c532167725ab7d085123209156c93cef22f2479cb9c8527060f1cd903aa9d149
+sortablejs 1.15.3 0ec37aefd8d8db017f66e02c2c63162afc8a91cf4607fdbe3bba199a8db06f62
+svelte 5.1.9 451e3908afd4e900d97d48d55f42213a20a6d8fbad5ea9f9db53c8722de434a2
+swiper 11.1.14 57aa749a237f6b99e09e7c58826bf62829f99ced15afdd9e2c78700720ac6910
+underscore 1.13.7 a252090ea284c52edc7c8a90e05cf97fb56e2d151a1e70c203e8ec27eb50cd66
+video.js 8.18.1 11b5e1215871db00c87a86279d862128c602cbf72b1cc57a23d8ab98e949246e
+world-countries 5.1.0 329eb6ef4099ffb590219c9beb634bf489a5e4b10d8ab0ac52a58ebf7b9f8495
+END
+  commit=c380ef9dc1dc62691757fdfeebdc2f85710e1e46
+  download canterbury.tar.gz cd8ab37f9b5197f8ddcfe98d5ba2d3e89d1ab541d500d753e6bd576a2018e5ee \
+    "https://codeload.github.com/pfalcon/canterbury-corpus/tar.gz/$commit"
+  package=$to/package
+  rm -rf "$package"
+  mkdir "$package"
+  tar -xzf "$to/download/canterbury.tar.gz" -C "$package" --strip-components=1
+  for set in canterbury calgary; do
+    find "$package/$set" -type f -size +20000c | while read -r path; do cp "$path" "$to/medium/$set-$(basename "$path")"; done
+  done
+  find "$package/artificial" -type f -exec cp {} "$to/edge" \;
+  rm -rf "$package"
+  touch "$to/.small"
+fi
+
+if [ "${1-}" = large ] && [ ! -e "$to/.large" ]; then
+  download silesia.zip 0626e25f45c0ffb5dc801f13b7c82a3b75743ba07e3a71835a41e3d9f63c77af https://sun.aei.polsl.pl/~sdeor/corpus/silesia.zip
+  rm -rf "$to/large"
+  mkdir -p "$to/large"
+  python3 -I -m zipfile -e "$to/download/silesia.zip" "$to/large" 2>/dev/null || unzip -q "$to/download/silesia.zip" -d "$to/large"
+  touch "$to/.large"
+fi

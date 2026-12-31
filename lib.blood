@@ -1,0 +1,440 @@
+/// gzip (RFC 1952), zlib (RFC 1950) and deflate (RFC 1951) in pure Blood: no FFI and no capabilities. It is not bzip2.
+///
+/// `decompress` and its variants take the whole input at once. [[Decoder]] takes it in pieces, in memory that does not depend
+/// on how much goes through it. [[with_parallel_decoder]] does that with several threads, and so does [[decompress_parallel_to]] if the input is
+/// all there. To compress there are the same ways, but for that one.
+namespace bzip
+
+/// What goes around the compressed data.
+@derive(Copy, Eq, Show)
+pub enum Format {
+    /// RFC 1952: what the `gzip` program and HTTP write. It has a CRC-32.
+    Gzip
+    /// RFC 1950: what PNG and Git have inside. It has an Adler-32.
+    Zlib
+    /// RFC 1951: nothing around, and nothing that says whether what comes out is right.
+    Deflate
+}
+
+/// Why an input was refused.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// It is not of this format, or it takes a dictionary.
+    BadHeader
+    Corrupt
+    /// It ends before its end.
+    Truncated
+    /// What came out is not what was compressed.
+    ChecksumMismatch
+    /// More would come out than what it was allowed to.
+    OutputTooLarge
+}
+
+/// Decompresses a gzip file whose output is of `max_out` bytes at most. If there are several one after another, as gzip
+/// allows, all of them. An input can take a thousand times as much memory once decompressed: `max_out` is for one from a stranger
+/// not to take it all.
+pub fn decompress(input: [u8], max_out: u64) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = []
+    let _ = decompress_into(input, max_out, mut out)?
+    out
+}
+
+/// Appends to `out` what [[decompress]] returns, and returns how many bytes that is. If it fails, `out` is as it was.
+pub fn decompress_into(input: [u8], max_out: u64, mut out: Vec<u8>) -> u64 fails { Error } {
+    let d = Decompressor.new()
+    d.decompress_into(input, .Gzip, max_out, mut out)?
+}
+
+/// What `input` decompresses to, `max_out` bytes at most, by several threads. It is for large inputs: it returns the same as
+/// [[Decompressor.decompress_into]] with any other, or fails as it does. The threads are those that `main` provides:
+///
+/// ```blood
+/// provide { std.sys.Host, std.tasks.PoolTasks } { run()? }
+/// ```
+pub fn decompress_parallel(input: [u8], format: Format, max_out: u64) -> Vec<u8> needs { std.tasks.Tasks } fails { Error } {
+    bzip.parallel.decompress(input, format, max_out)?
+}
+
+/// Decompresses inputs that are whole. It keeps its tables from one to the next one, which with small ones is a good part of
+/// the time.
+pub struct Decompressor {
+    priv whole: Box<bzip.inflate.Whole>
+}
+
+pub fn Decompressor.new() -> Decompressor { Decompressor { whole: Box.new(bzip.inflate.Whole.new()) } }
+
+/// Appends to `out` what `input` decompresses to, `max_out` bytes at most, and returns how many that is. If it is gzip, there
+/// can be several one after another. If it fails, `out` is as it was.
+pub fn Decompressor.decompress_into(mut d: Decompressor, input: [u8], format: Format, max_out: u64, mut out: Vec<u8>) -> u64 fails { Error } {
+    let before = out.len()
+    errdefer out.truncate(before)
+    let whole = d.whole.view_of_mut()
+    let at: u64 = 0
+    loop {
+        let from = out.len()
+        at = whole[0].append_one(input, at, format, max_out - (from - before), mut out)?
+        if format != .Gzip { break }
+        // Some programs fill with zeros up to the size of a block.
+        while at < input.len() && input[at] == 0 { at += 1 }
+        if at == input.len() { break }
+    }
+    out.len() - before
+}
+
+/// Decompresses the first file of `input` to the start of `output`. Answers how many bytes it takes there and how many are of
+/// the input.
+pub fn Decompressor.decompress_to_slice(mut d: Decompressor, input: [u8], format: Format, mut output: [u8]) -> (u64, u64) fails { Error } {
+    let whole = d.whole.view_of_mut()
+    whole[0].to_slice(input, format, mut output)?
+}
+
+/// Decompresses a stream in pieces, cut anywhere, in memory that doesn't depend on how long it is.
+///
+/// ```blood
+/// let d = bzip.Decoder.new(.Gzip, 1 << 30)
+/// let out: Vec<u8> = []
+/// for chunk in chunks {
+///     let _ = d.push(chunk, mut out)?
+/// }
+/// d.finish()?
+/// ```
+pub struct Decoder {
+    priv stream: Box<bzip.inflate.Stream>
+}
+
+/// A decoder of `format` that gives `max_out` bytes at most.
+pub fn Decoder.new(format: Format, max_out: u64) -> Decoder { Decoder { stream: Box.new(bzip.inflate.Stream.new(format, max_out)) } }
+
+/// Takes `chunk` and appends to `out` all that comes out of what there has been until now. Returns how many of its bytes are of the stream:
+/// all of them if it is gzip, where another file can come after one. If it fails, it fails from then on.
+pub fn Decoder.push(mut d: Decoder, chunk: [u8], mut out: Vec<u8>) -> u64 fails { Error } {
+    let stream = d.stream.view_of_mut()
+    stream[0].push(chunk, mut out)?
+}
+
+/// Says whether the stream was whole.
+pub fn Decoder.finish(move d: Decoder) fails { Error } {
+    let stream = d.stream.view_of()
+    stream[0].finish()?
+}
+
+/// Says whether the stream was whole, as [[Decoder.finish]] does, and in any case starts another one of the same format, which gives `max_out`
+/// bytes at most. It keeps the memory, so with small streams it takes less than a new decoder for each one.
+pub fn Decoder.restart(mut d: Decoder, max_out: u64) fails { Error } {
+    let stream = d.stream.view_of_mut()
+    let ending = try stream[0].finish()
+    stream[0].restart(max_out)
+    ending?
+}
+
+/// Lends to `body` a decoder that decompresses with several threads, which work while `body` reads and writes. It returns what `body` returns, or
+/// fails as it does. The threads are those that `main` provides:
+///
+/// ```blood
+/// provide { std.sys.Host, std.tasks.PoolTasks } {
+///     bzip.with_parallel_decoder(.Gzip, 1 << 40) { mut d =>
+///         let out: Vec<u8> = []
+///         for chunk in chunks {
+///             let at: u64 = 0
+///             while at < chunk.len() {
+///                 at += d.push(chunk[at..], mut out)?
+///                 file.write(out)?
+///                 out.clear()
+///             }
+///         }
+///         loop {
+///             let has_more = d.finish(mut out)?
+///             file.write(out)?
+///             out.clear()
+///             if !has_more { break }
+///         }
+///     }
+/// }
+/// ```
+///
+/// What comes out is what a [[Decoder]] gives, and if the input is wrong, it fails as it does after the same bytes. It needs up to 30 MB for each
+/// thread, however long the stream is and however much comes out of a few bytes. The first 2 MB, or 4 if the threads are fewer than four, are
+/// for one thread, and so is all of a stream that could not be compressed.
+@inline
+pub fn with_parallel_decoder<R>(format: Format, max_out: u64, body: (mut ParallelDecoder) -> R fails E) -> R needs { std.tasks.Tasks } fails E {
+    let desk = bzip.pieces.OpenDesk.new(format, max_out, bzip.pieces.USUAL)
+    defer desk.close()
+    scope {
+        let team = fork { desk.run([]) }
+        defer {
+            desk.stop()
+            std.tasks.Task.join_ok(move team)
+        }
+        let d = ParallelDecoder { opener: bzip.pieces.Opener.new(desk) }
+        body(mut d)?
+    }
+}
+
+/// Gives to `write` what `input` decompresses to, `max_out` bytes at most, in order and in pieces of up to 5 MB, with several threads.
+///
+/// It is for a large file that is mapped to memory: use it instead of [[decompress_parallel]] if what comes out does not have to be in memory all at
+/// once, and instead of [[with_parallel_decoder]] if the input is all there, because then each thread reads what it decompresses and nobody copies it.
+/// It needs as much memory as that one, besides the input.
+///
+/// If the input is wrong, it fails as a [[Decoder]] does, after the same bytes. It fails as `write` does too, and then nothing else comes out. What
+/// comes after the end of a zlib or deflate stream is left out.
+///
+/// ```blood
+/// provide { std.sys.Host, std.tasks.PoolTasks } {
+///     bzip.decompress_parallel_to(input, .Gzip, 1 << 40) { bytes => file.write(bytes)? }?
+/// }
+/// ```
+@inline
+pub fn decompress_parallel_to(
+    input: [u8], format: Format, max_out: u64, write: ([u8]) -> () fails E,
+) needs { std.tasks.Tasks } fails { Error, E } {
+    let desk = bzip.pieces.OpenDesk.new(format, max_out, bzip.pieces.USUAL)
+    defer desk.close()
+    scope {
+        let team = fork { desk.run(input) }
+        defer {
+            desk.stop()
+            std.tasks.Task.join_ok(move team)
+        }
+        let opener = bzip.pieces.Opener.new(desk)
+        let out: Vec<u8> = []
+        loop {
+            let has_more = try opener.next(input, mut out)
+            if !out.is_empty() { write(out)? }
+            out.clear()
+            if !has_more? { break }
+        }
+    }
+}
+
+/// A [[Decoder]] of several threads: [[with_parallel_decoder]] lends it.
+pub struct ParallelDecoder {
+    priv opener: bzip.pieces.Opener
+}
+
+/// Takes what it can of `chunk`, and appends to `out` what comes out next, 5 MB at most, if it is there. Returns how many bytes it has taken: the
+/// rest has to be given again. What comes after the end of a zlib or deflate stream is taken and left out. If it fails, what comes before what is
+/// wrong is in `out`, and it fails from then on.
+pub fn ParallelDecoder.push(mut d: ParallelDecoder, chunk: [u8], mut out: Vec<u8>) -> u64 fails { Error } { d.opener.push(chunk, mut out)? }
+
+/// Once the input is over, appends to `out` what comes out next, 5 MB at most, and says whether it has to be called again. It fails if the
+/// stream was not whole.
+pub fn ParallelDecoder.finish(mut d: ParallelDecoder, mut out: Vec<u8>) -> bool fails { Error } { d.opener.finish([], mut out)? }
+
+/// The level that doesn't compress.
+pub const MIN_LEVEL: u8 = 0
+/// The level that compresses the most.
+pub const MAX_LEVEL: u8 = 12
+
+/// How hard to compress: 0 doesn't, 1 is the fastest one and 12 makes the smallest output.
+///
+/// A literal out of range does not compile, and neither does a number that is only known when the program runs, until it is checked:
+/// `Level.check(n)` returns an `Option<Level>`, `Level(n)` traps if it is not one, and inside of `if n <= MAX_LEVEL { .. }` any `u8` is
+/// a level.
+pub type Level = u8 where self <= MAX_LEVEL
+
+impl std.Show for Level { fn show(x: Level, mut s: str) { s.push_u64(x.to_u64()) } }
+
+/// How to compress. Every field has a default.
+@derive(Copy, Eq, Show)
+pub struct EncodeOptions {
+    pub level: Level = 6
+    pub format: Format = .Gzip
+    /// Whether to look for what comes up again. Without it the level matters only if it is 0, and each byte takes more or fewer bits by how
+    /// many times it comes up: it is the fastest way, for what seldom repeats itself, as the samples of a picture or of a sound.
+    pub copies: bool = true
+    /// About how many bytes an [[Encoder]] will be given, or 0 if nobody knows: with few, it takes less memory. Any number may come
+    /// after all.
+    pub size_hint: u64 = 0
+}
+
+/// gzip at level 6.
+pub fn EncodeOptions.standard() -> EncodeOptions { EncodeOptions {} }
+
+/// Compresses `input` to a gzip file, with the standard options.
+pub fn compress(input: [u8]) -> Vec<u8> { compress_with_options(input, EncodeOptions.standard()) }
+
+/// Compresses `input` with `options`.
+pub fn compress_with_options(input: [u8], options: EncodeOptions) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let _ = compress_into(input, options, mut out)
+    out
+}
+
+/// Appends to `out` what [[compress_with_options]] returns, and returns how many bytes that is.
+pub fn compress_into(input: [u8], options: EncodeOptions, mut out: Vec<u8>) -> u64 {
+    let c = Compressor.new()
+    c.compress_into(input, options, mut out)
+}
+
+/// What [[compress_with_options]] returns, by several threads, for large inputs: they share it out in pieces of a megabyte, and the output is up to
+/// 1 % larger. The threads are those that `main` provides:
+///
+/// ```blood
+/// provide { std.sys.Host, std.tasks.PoolTasks } { run()? }
+/// ```
+pub fn compress_parallel(input: [u8], options: EncodeOptions) -> Vec<u8> needs { std.tasks.Tasks } { bzip.parallel.compress(input, options) }
+
+/// The most bytes that an input of `size` bytes compresses to, at any level, if it is whole: a few more than it has.
+pub fn compress_bound(size: u64, format: Format) -> u64 { bzip.deflate.raw_size(size) + bzip.frame.size_around(format) }
+
+/// Compresses inputs that are whole. It keeps its memory from one to the next one, which with small ones is a good part of
+/// the time.
+pub struct Compressor {
+    priv deflater: Box<bzip.deflate.Deflater>
+    /// What goes to the memory of the caller next.
+    priv rest: Vec<u8>
+}
+
+pub fn Compressor.new() -> Compressor { Compressor { deflater: Box.new(bzip.deflate.Deflater.new()), rest: [] } }
+
+/// Appends to `out` what `input` compresses to, and returns how many bytes that is.
+pub fn Compressor.compress_into(mut c: Compressor, input: [u8], options: EncodeOptions, mut out: Vec<u8>) -> u64 {
+    let before = out.len()
+    bzip.frame.write_header(options, mut out)
+    let deflater = c.deflater.view_of_mut()
+    let sum = bzip.frame.new_sum(options.format)
+    deflater[0].whole(options, input, true, mut sum, mut out)
+    bzip.frame.write_trailer(options.format, sum.value, input.len(), mut out)
+    out.len() - before
+}
+
+/// Compresses `input` to the start of `output`, and returns how many bytes that is, or `None` if they don't fit. In [[compress_bound]] bytes,
+/// they do.
+pub fn Compressor.compress_to_slice(mut c: Compressor, input: [u8], options: EncodeOptions, mut output: [u8]) -> Option<u64> {
+    let around = bzip.frame.size_around(options.format)
+    if output.len() < around { return .None }
+    let after = bzip.frame.trailer_size(options.format)
+    let start = around - after
+    bzip.frame.put_header(options, mut output)
+    c.rest.clear()
+    let deflater = c.deflater.view_of_mut()
+    let sum = bzip.frame.new_sum(options.format)
+    let room = output.len() - after
+    let .Some(size) = deflater[0].to_slice(options, input, mut sum, mut c.rest, mut output[start..room]) else { return .None }
+    bzip.frame.put_trailer(options.format, sum.value, input.len(), mut output[start + size..])
+    .Some(around + size)
+}
+
+/// Compresses a stream in pieces.
+///
+/// `push` adds bytes, `flush` makes all of them readable and `finish` ends the stream. Each one appends to `out` whatever is ready, so the
+/// caller may empty `out` between calls. The memory depends on the level, and never on how long the stream is. Without `finish`, the
+/// stream is cut short, and decoders refuse it.
+///
+/// ```blood
+/// let e = bzip.Encoder.new(bzip.EncodeOptions { level: 4 })
+/// let out: Vec<u8> = []
+/// e.push("hello, ", mut out)
+/// e.flush(mut out)
+/// e.push("world", mut out)
+/// e.finish(mut out)
+/// ```
+pub struct Encoder {
+    priv options: EncodeOptions
+    priv stream: Box<bzip.deflate.Stream>
+    priv sum: bzip.inflate.Sum
+    priv size: u64
+    priv has_header: bool
+}
+
+/// An encoder with `options`.
+pub fn Encoder.new(options: EncodeOptions) -> Encoder {
+    Encoder {
+        options, stream: Box.new(bzip.deflate.Stream.new(options)), sum: bzip.frame.new_sum(options.format), size: 0,
+        has_header: false,
+    }
+}
+
+/// Adds `chunk` to the stream. What it compresses to may come out now or in a later call.
+pub fn Encoder.push(mut e: Encoder, chunk: [u8], mut out: Vec<u8>) {
+    e.start(mut out)
+    e.size += chunk.len()
+    let stream = e.stream.view_of_mut()
+    stream[0].push(chunk, mut e.sum, mut out)
+}
+
+/// Writes everything pushed so far, up to a whole byte: a decoder given the output up to here returns all the input up to here. Each
+/// flush costs some compression.
+pub fn Encoder.flush(mut e: Encoder, mut out: Vec<u8>) {
+    e.start(mut out)
+    let stream = e.stream.view_of_mut()
+    stream[0].flush(mut out)
+}
+
+/// Writes what is left and ends the stream. Nothing can come after that, so it takes the encoder.
+pub fn Encoder.finish(move e: Encoder, mut out: Vec<u8>) { e.end(mut out) }
+
+/// Writes what is left and ends the stream, as [[Encoder.finish]] does, and starts another one with the same options. It keeps the memory, so
+/// with small streams it takes much less than a new encoder for each one.
+pub fn Encoder.restart(mut e: Encoder, mut out: Vec<u8>) {
+    e.end(mut out)
+    let stream = e.stream.view_of_mut()
+    stream[0].restart()
+    e.sum = bzip.frame.new_sum(e.options.format)
+    e.size = 0
+    e.has_header = false
+}
+
+priv fn Encoder.end(mut e: Encoder, mut out: Vec<u8>) {
+    e.start(mut out)
+    let stream = e.stream.view_of_mut()
+    stream[0].finish(mut out)
+    bzip.frame.write_trailer(e.options.format, e.sum.value, e.size, mut out)
+}
+
+/// The header comes out with the first bytes.
+priv fn Encoder.start(mut e: Encoder, mut out: Vec<u8>) {
+    if !e.has_header { bzip.frame.write_header(e.options, mut out) }
+    e.has_header = true
+}
+
+/// Lends to `body` an encoder that compresses with several threads, which work while `body` reads and writes. It returns what `body` returns, or
+/// fails as it does. The threads are those that `main` provides:
+///
+/// ```blood
+/// provide { std.sys.Host, std.tasks.PoolTasks } {
+///     bzip.with_parallel_encoder(options) { mut e =>
+///         let out: Vec<u8> = []
+///         for chunk in chunks {
+///             e.push(chunk, mut out)
+///             file.write(out)?
+///             out.clear()
+///         }
+///         e.finish(mut out)
+///         file.write(out)?
+///     }
+/// }
+/// ```
+///
+/// What comes out is what [[compress_parallel]] returns, however many threads there are and however the input is cut. It needs from 2 to 4 MiB
+/// for each thread, and what each one takes to compress at that level. Level 0 is done where `body` runs: to share it out takes longer.
+@inline
+pub fn with_parallel_encoder<R>(options: EncodeOptions, body: (mut ParallelEncoder) -> R fails E) -> R needs { std.tasks.Tasks } fails E {
+    let desk = bzip.pieces.PackDesk.new(options)
+    defer desk.close()
+    scope {
+        let team = fork { desk.run() }
+        defer {
+            desk.stop()
+            std.tasks.Task.join_ok(move team)
+        }
+        let e = ParallelEncoder { packer: bzip.pieces.Packer.new(desk) }
+        body(mut e)?
+    }
+}
+
+/// An [[Encoder]] of several threads: [[with_parallel_encoder]] lends it.
+pub struct ParallelEncoder {
+    priv packer: bzip.pieces.Packer
+}
+
+/// Adds `chunk` to the stream. What it compresses to may come out now or in a later call.
+pub fn ParallelEncoder.push(mut e: ParallelEncoder, chunk: [u8], mut out: Vec<u8>) { e.packer.push(chunk, mut out) }
+
+/// Writes everything pushed so far, up to a whole byte: a decoder given the output up to here returns all the input up to here. It waits for
+/// all the threads, and each flush costs some compression.
+pub fn ParallelEncoder.flush(mut e: ParallelEncoder, mut out: Vec<u8>) { e.packer.flush(mut out) }
+
+/// Writes what is left and ends the stream. Nothing can come after that.
+pub fn ParallelEncoder.finish(mut e: ParallelEncoder, mut out: Vec<u8>) { e.packer.finish(mut out) }

@@ -1,0 +1,46 @@
+#!/bin/sh
+# Installs the last commit from Git in empty projects, as whoever uses the package does, and compresses with it: one that gives it no
+# capabilities, and two with several threads, all at once and in pieces. A tag is all it takes to publish, so this has to work before there is one.
+set -eu
+root=$(cd "$(dirname "$0")/.." && pwd)
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+# try NAME CAPS PACKED [ARG]...: a project with those capabilities where PACKED is what `text` compresses to. The other arguments are for
+# `pkg add`.
+try() {
+  name=$1 caps=$2 packed=$3
+  shift 3
+  mkdir "$tmp/$name"
+  cd "$tmp/$name"
+  cat >package.blood <<END
+Package {
+    name: "app"
+    entry: "app.main"
+    caps: [$caps]
+}
+END
+  cat >main.blood <<END
+namespace app
+
+pub fn main() -> u8 {
+    let text = std.bytes.of_str("to be, or not to be, or to be, or not to be")
+    let packed = $packed
+    if packed.len() < text.len() { 0 } else { 1 }
+}
+END
+  "$root/tools/blood" pkg add "file://$root" --rev="$(git -C "$root" rev-parse HEAD)" --name=bzip "$@"
+  # With a store that goes away too: Blood keeps the others for good, and refuses one inside the project.
+  "$root/tools/blood" --db "$tmp/store-$name" run app.main
+  echo "ok: installed and compressed, $name"
+}
+try alone "" 'bzip.compress(text)'
+try threads .Scheduler 'provide { std.tasks.PoolTasks } { bzip.compress_parallel(text, bzip.EncodeOptions.standard()) }' --caps=Scheduler
+try pieces .Scheduler 'provide { std.tasks.PoolTasks } {
+        bzip.with_parallel_encoder(bzip.EncodeOptions.standard()) { mut e =>
+            let out: Vec<u8> = []
+            e.push(text, mut out)
+            e.finish(mut out)
+            out
+        }
+    }' --caps=Scheduler
