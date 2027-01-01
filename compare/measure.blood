@@ -14,7 +14,7 @@ fn Rival.short(r: Rival) -> str { if r.who == "std" { "Blood's std" } else { r.n
 fn rivals() -> Vec<Rival> {
     [
         Rival { who: "ours", name: "bzip", levels: "none 0 1 2 3 4 5 6 7 8 9 10 11 12 -1" }
-        Rival { who: "std", name: "Blood's std 0.0.28", levels: "0 1 2 3 4 5 6 7 8 9 -1" }
+        Rival { who: "std", name: "Blood's std 0.0.30", levels: "0 1 2 3 4 5 6 7 8 9 -1" }
         Rival { who: "libdeflate", name: "libdeflate 1.27", levels: "0 1 2 3 4 5 6 7 8 9 10 11 12 -1" }
         Rival { who: "isa-l", name: "ISA-L 2.32.1", levels: "0 1 2 3 -1" }
         Rival { who: "zlib-ng", name: "zlib-ng 2.3.3", levels: "0 1 2 3 4 5 6 7 8 9 -1" }
