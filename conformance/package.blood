@@ -9,6 +9,8 @@ Package {
     deps: [Dep { name: "bzip", source: .Path { path: ".." } }]
     ffi: Ffi {
         symbols: ["others_*"]
-        common: Link { lib_dirs: ["lib"], libs: ["others"] }
+        links: [
+            Link { libs: ["others"], lib_dirs: ["lib"] }
+        ]
     }
 }
