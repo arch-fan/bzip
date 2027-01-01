@@ -324,8 +324,7 @@ fn Plan.part(mut p: Plan, around: [u8], at: u64, size: u64, left: u64, done: u64
         if end > left { return (left - size, cut(around, left, end - left, mut tokens, last)) }
         return (end - size, last)
     }
-    // Small ones have small pieces.
-    let piece = std.num.max((size + 127) / 128 * 8, 32)
+    let piece = piece_of(size)
     let end = piece * PIECES_OF_PART + effort.overlap
     if has_short {
         for i in size..end {
@@ -339,7 +338,7 @@ fn Plan.part(mut p: Plan, around: [u8], at: u64, size: u64, left: u64, done: u64
     let (past, last) = p.plan(at == 0, around, at, size, left, done, piece, mut tokens, made)
     if at % (DOUBT * PART) == PART {
         if p.lately.doubt() is .Some(other) {
-            let (new_past, new_last) = p.plan_again(move other, around, at, size, left, done, piece, mut tokens, made, past, last)
+            let (new_past, new_last) = p.plan_again(move other, around, at, size, left, done, mut tokens, made, past, last)
             past = new_past
             last = new_last
         }
@@ -348,11 +347,14 @@ fn Plan.part(mut p: Plan, around: [u8], at: u64, size: u64, left: u64, done: u64
     (past, last)
 }
 
+/// How many places each piece of a part of `size` ones has: small ones have small pieces.
+priv fn piece_of(size: u64) -> u64 { std.num.max((size + 127) / 128 * 8, 32) }
+
 /// Plans the part again as if `other` was what there had been, and leaves that if it is better than the plan that ends at `last`.
 priv fn Plan.plan_again(
-    mut p: Plan, move other: Lately, around: [u8], at: u64, size: u64, left: u64, done: u64, piece: u64, mut tokens: [u32], made: u64,
-    past: u64, last: u64,
+    mut p: Plan, move other: Lately, around: [u8], at: u64, size: u64, left: u64, done: u64, mut tokens: [u32], made: u64, past: u64, last: u64,
 ) -> (u64, u64) {
+    let piece = piece_of(size)
     let before: Vec<u32> = Vec.filled(last - made, 0)
     let _ = std.slice.copy_from(mut before, tokens[made..last])
     let old = std.mem.replace(mut p.lately, move other)

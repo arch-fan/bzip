@@ -243,7 +243,7 @@ fn Strip.find_start(mut s: Strip, input: [u8], format: bzip.Format, from: u64, t
 fn Strip.go(
     mut s: Strip, input: [u8], is_whole: bool, format: bzip.Format, limit: u64, passed: std.sync.Atomic<u64>, index: u64,
 ) -> Stop fails { bzip.Error } {
-    let none = Sum.new(.None)
+    let none = Sum.new(.Absent)
     loop {
         if passed.load(.Relaxed) > index { return .Unneeded }
         if s.is_between {

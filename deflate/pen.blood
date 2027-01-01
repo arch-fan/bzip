@@ -23,8 +23,8 @@ priv fn Pen.make_spelling(mut p: Pen) { p.spelling = Vec.filled(1, Spelling.new(
 /// With which codes a block is written.
 @derive(Copy)
 enum Words {
-    /// None: it is already written, as it is.
-    None
+    /// Without any: it is already written, as it is.
+    Raw
     Own
     Known
 }
@@ -35,7 +35,7 @@ fn Pen.block(mut p: Pen, tokens: [u32], counts: [u32; 320], data: [u8], size: u6
     let words = p.start(counts, LONGEST_WORD, data, size, is_last, mut out)
     let dst = out.view_of_mut()
     match words {
-        .None => return
+        .Raw => return
         .Own => {
             if p.spelling.is_empty() { p.make_spelling() }
             p.spelling[0].fill(p.codes[0])
@@ -63,7 +63,7 @@ fn Pen.start(
     let bits = std.num.min(own, known)
     if as_is <= bits {
         p.raw(data[0..size], is_last, mut out)
-        return .None
+        return .Raw
     }
     out.resize_u8(before + bits / 8 + 2 + SLACK, 0)
     let dst = out.view_of_mut()

@@ -15,10 +15,10 @@ priv const SHARE: u64 = 262144
 /// What a piece compresses to, up to a whole byte, and its checksum.
 priv struct Part { index: u64, bytes: Vec<u8>, sum: u32 }
 
-/// The whole file or stream.
+/// The whole file or stream, of an input with more than one piece.
 fn compress(input: [u8], options: bzip.EncodeOptions) -> Vec<u8> needs { std.tasks.Tasks } {
     let piece = piece_size(options)
-    let count = std.num.max((input.len() + piece - 1) / piece, 1)
+    let count = (input.len() + piece - 1) / piece
     let next = std.sync.Atomic.new(0u64)
     let made = std.tasks.run_workers(std.num.min(count, std.tasks.Tasks.width()), |_| -> Vec<Part> {
         let deflater = bzip.deflate.Deflater.new()

@@ -11,7 +11,7 @@ struct Sum {
 }
 
 @derive(Copy, Eq)
-enum SumKind { None, Crc32, Adler32 }
+enum SumKind { Absent, Crc32, Adler32 }
 
 fn Sum.new(kind: SumKind) -> Sum { Sum { kind, value: if kind == .Adler32 { 1 } else { 0 } } }
 
@@ -38,7 +38,7 @@ fn Sum.add_copy(mut s: Sum, src: [u8], mut dst: [u8]) {
 @overflow(wrap)
 priv fn Sum.add_copy_far(mut s: Sum, src: [u8], mut dst: [u8]) {
     match s.kind {
-        .None => {
+        .Absent => {
             let _ = std.slice.copy_bytes(mut dst, src)
         }
         .Adler32 => s.value = adler_copy(s.value, src, mut dst)
@@ -159,7 +159,7 @@ priv fn weights(first: i16) -> simd<i16, 16> {
 
 fn Sum.add(mut s: Sum, dst: [u8], to: u64) {
     match s.kind {
-        .None => {}
+        .Absent => {}
         .Crc32 => s.value = std.hash.crc32_from(s.value, dst[s.pos..to])
         .Adler32 => s.value = std.compress.deflate.adler32_from(s.value, dst[s.pos..to])
     }

@@ -181,21 +181,33 @@ fn Dense.push(mut d: Dense, data: [u8], mut out: Vec<u8>) {
         d.size += n
         from += n
         // Not if it could be all that there is: the end would be another block.
-        if d.size == most && from < data.len() { d.go(false, false, mut out) }
+        if d.size == most && from < data.len() { d.go(.Piece, mut out) }
     }
 }
 
 /// Writes all that there is. If it `is_last`, that is the end; if not, what makes it end in a whole byte.
 @overflow(wrap)
 fn Dense.finish(mut d: Dense, is_last: bool, mut out: Vec<u8>) {
-    if d.size == d.piece + LONGEST { d.go(false, false, mut out) }
-    if d.size > d.done { d.go(true, is_last, mut out) } else if is_last { d.pen.block([], [0; 320], [], 0, true, mut out) }
+    if d.size == d.piece + LONGEST { d.go(.Piece, mut out) }
+    if d.size > d.done { d.go(if is_last { .End } else { .Rest }, mut out) } else if is_last { d.pen.block([], [0; 320], [], 0, true, mut out) }
     if is_last { d.pen.end(mut out) } else { d.pen.raw([], false, mut out) }
 }
 
-/// Finds the way through what there is, and writes its blocks, up to the last one, which can go on, if it has not to be `whole`.
+/// How much is written at once.
+@derive(Copy, Eq)
+priv enum Stretch {
+    /// What a piece has. Its last block can go on after it.
+    Piece
+    /// All that there is.
+    Rest
+    /// The same, and nothing comes after it.
+    End
+}
+
+/// Finds the way through what there is, and writes its blocks: all of them, or those of a piece, up to the last one.
 @overflow(wrap)
-priv fn Dense.go(mut d: Dense, whole: bool, is_last: bool, mut out: Vec<u8>) {
+priv fn Dense.go(mut d: Dense, stretch: Stretch, mut out: Vec<u8>) {
+    let (whole, is_last) = (stretch != .Piece, stretch == .End)
     let end = if whole { d.size } else { d.piece }
     std.slice.fill(mut d.room[FRONT + d.size..FRONT + d.size + BACK], 0)
     if !d.is_ready { d.start(if is_last { end } else { u64.MAX }) }
@@ -312,7 +324,7 @@ priv fn Dense.guess(mut d: Dense, end: u64) {
 priv fn Dense.start_with(mut d: Dense, counts: [u32; 320], end: u64) {
     d.blocks.clear()
     d.blocks.push(Block { from: 0, to: end, first: 0, last: 0, counts, prices: Costs.new() })
-    let _ = d.blocks[0].set_prices(counts, false, false, mut d.pen.codes[0])
+    let _ = d.blocks[0].set_prices(counts, .Counts, mut d.pen.codes[0])
 }
 
 /// Starts again with the best blocks that were found, but with a third of the counts of each one changed for those of others.
@@ -331,7 +343,7 @@ priv fn Dense.shake(mut d: Dense) {
             d.dice = d.dice * 0x5851_f42d_4c95_7f2d + 0x1405_7b7e_f767_814f
             if (d.dice >> 32) % 3 == 0 { d.blocks[i].counts[k] = old[from + (d.dice >> 40) % many] }
         }
-        let _ = d.blocks[i].set_prices(all, false, false, mut d.pen.codes[0])
+        let _ = d.blocks[i].set_prices(all, .Counts, mut d.pen.codes[0])
     }
 }
 
@@ -339,18 +351,29 @@ priv fn Dense.shake(mut d: Dense) {
 /// own counts would never take what it doesn't have yet, even if it is better.
 priv const OTHERS: u32 = 32
 
-/// Sets what each thing takes by how many times each symbol comes up, there and in `all` the blocks together. If it `is_exact`, by the words
-/// that the block will have, or if not `is_close` by about those. Returns how many bits it takes then, or the most that there can be.
+/// By what the prices of a block are set.
+@derive(Copy, Eq)
+priv enum Basis {
+    /// How many times each symbol comes up.
+    Counts
+    /// About the words that the block will have.
+    Words
+    /// The very words.
+    ExactWords
+}
+
+/// Sets what each thing takes by how many times each symbol comes up, there and in `all` the blocks together, and by the words of the block if
+/// that is the `basis`. Returns how many bits it takes then, or the most that there can be.
 @inline(never)
 @overflow(wrap)
-priv fn Block.set_prices(mut b: Block, all: [u32; 320], is_exact: bool, is_close: bool, mut c: Codes) -> u64 {
+priv fn Block.set_prices(mut b: Block, all: [u32; 320], basis: Basis, mut c: Codes) -> u64 {
     let bits = [0u32; 320]
     price_some(b.counts, all, 0, 286, mut bits)
     price_some(b.counts, all, FAR, FAR + 30, mut bits)
     let size = u64.MAX
-    if is_exact {
+    if basis != .Counts {
         b.counts[END] = 1
-        size = if is_close { c.fit_closely(b.counts) } else { c.fit(b.counts, LONGEST_WORD) }
+        size = if basis == .ExactWords { c.fit_closely(b.counts) } else { c.fit(b.counts, LONGEST_WORD) }
         for i in 0..SYMBOLS { if c.lengths[i] != 0 { bits[i] = c.lengths[i].to_u32() * 256 } }
     }
     b.prices.set(bits)
@@ -521,7 +544,8 @@ priv fn Dense.price(mut d: Dense, is_exact: bool) -> u64 {
     let all = [0u32; 320]
     for block in d.blocks { add(mut all, block.counts) }
     let bits: u64 = 0
-    for i in 0..d.blocks.len() { bits = bits.saturating_add(d.blocks[i].set_prices(all, is_exact, d.effort.is_close, mut d.pen.codes[0])) }
+    let basis: Basis = if !is_exact { .Counts } else if d.effort.is_close { .ExactWords } else { .Words }
+    for i in 0..d.blocks.len() { bits = bits.saturating_add(d.blocks[i].set_prices(all, basis, mut d.pen.codes[0])) }
     bits
 }
 

@@ -75,7 +75,7 @@ fn size_around(format: bzip.Format) -> u64 {
 
 /// The checksum of each format.
 fn new_sum(format: bzip.Format) -> bzip.inflate.Sum {
-    bzip.inflate.Sum.new(match format { .Deflate => .None, .Zlib => .Adler32, .Gzip => .Crc32 })
+    bzip.inflate.Sum.new(match format { .Deflate => .Absent, .Zlib => .Adler32, .Gzip => .Crc32 })
 }
 
 /// Whether the trailer at `at`, which is whole, is that of `size` bytes with that checksum.

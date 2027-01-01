@@ -196,23 +196,22 @@ priv fn Every.put_in(mut e: Every, bytes: [u8], gone: u64, place: u64, many: u64
 priv fn Every.grow<IsKnown: Flag>(
     mut e: Every, bytes: [u8], gone: u64, place: u64, size: u64, is_new: bool, first: u32, other: u32, mut found: [u32; 1024],
 ) -> u64 {
-    let is_known = IsKnown.is_on()
     let at = FRONT + place
     let now = (gone + place - e.start + WINDOW + 1).to_u32()
     let most = std.num.min(size - place, LONGEST)
-    e.set(CHAIN + (now.to_u64() & (WINDOW - 1)), other, is_known)
+    e.set(CHAIN + (now.to_u64() & (WINDOW - 1)), other, IsKnown.is_on())
     let (some, best) = if is_new { e.look_nearby(bytes, at, now, other, most, mut found) } else { (0u64, LONGEST) }
-    go_down(mut e.places[0..2 * WINDOW], mut e.undone, bytes, at, now, first, e.depth, most, some, best, is_known, mut found)
+    go_down<IsKnown>(mut e.places[0..2 * WINDOW], mut e.undone, bytes, at, now, first, e.depth, most, some, best, mut found)
 }
 
 /// Goes down from the root, the place `other`, putting what it meets under the new place `now`, that is in `bytes` at `at`. Adds the
 /// steps of the copies longer than `best`, of `most` bytes at the most, to the `some` ones that are in `found`. Returns how many there
-/// are then.
+/// are then. Unless all that comes after the new one `IsKnown`, it leaves in `undone` what it changes.
 @inline(always)
 @overflow(wrap)
-priv fn go_down(
+priv fn go_down<IsKnown: Flag>(
     mut nodes: [u32], mut undone: Vec<(u64, u32)>, bytes: [u8], at: u64, now: u32, other: u32, depth: u64, most: u64, some: u64, best: u64,
-    is_known: bool, mut found: [u32; 1024],
+    mut found: [u32; 1024],
 ) -> u64 {
     let (next, count, longest) = (other, some, best)
     // Where the next one with less goes, and the next one with more, and how many bytes the last one of each has as this place has.
@@ -256,7 +255,7 @@ priv fn go_down(
         // Which one goes first can't be guessed, so nothing jumps by it.
         let is_less = its_word.swap_bytes() < own_word.swap_bytes()
         let to = if is_less { less } else { more }
-        if !is_known { undone.push((to, nodes[to & (2 * WINDOW - 1)])) }
+        if !IsKnown.is_on() { undone.push((to, nodes[to & (2 * WINDOW - 1)])) }
         nodes[to & (2 * WINDOW - 1)] = next
         less = if is_less { own + 1 } else { less }
         more = if is_less { more } else { own }
@@ -265,7 +264,7 @@ priv fn go_down(
         next = if is_less { its_more } else { its_less }
         length = std.num.min(less_length, more_length)
     }
-    if !is_known {
+    if !IsKnown.is_on() {
         undone.push((less, nodes[less & (2 * WINDOW - 1)]))
         undone.push((more, nodes[more & (2 * WINDOW - 1)]))
     }
