@@ -32,7 +32,7 @@ fn draw_sample(mut t: std.Tape, size: SampleSize) -> Sample {
     for _ in 0..t.pick(12) { cuts.push(Cut { size: draw_len(mut t, len), flush: t.bool() }) }
     // The right one, or any other.
     let size_hint = match t.pick(6) { 0 => input.len(), 1 => t.uint_span(1, 300), 2 => t.uint_span(1, 2 * limit), 3 => std.u64.MAX, _ => 0 }
-    Sample { input, options: .{ level: bzip.Level(level), format: FORMATS[t.pick(3)], copies: t.pick(12) != 0, size_hint }, cuts }
+    Sample { input, options: .{ level: bzip.Level(level), format: FORMATS[t.pick(3)], copies: t.pick(12) != 0, size_hint, saves_memory: t.bool() }, cuts }
 }
 
 /// `len` bytes of everything that a sample can hold, always the same.

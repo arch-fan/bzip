@@ -1,9 +1,10 @@
 namespace bzip
 
-/// Every way to compress: each level, and without copies.
+/// Every way to compress: each level, without copies, and with little memory.
 fn all_ways() -> Vec<EncodeOptions> {
     let all: Vec<EncodeOptions> = [EncodeOptions { level: Level(level) } for level in MIN_LEVEL..MAX_LEVEL + 1]
     all.push(EncodeOptions { copies: false })
+    all.push(EncodeOptions { level: 4, saves_memory: true })
     all
 }
 
@@ -50,6 +51,52 @@ test "goes around: words" {
 test "goes around: bytes without order" {
     let (c, d) = (Compressor.new(), Decompressor.new())
     for size in SIZES { goes_around(mut c, mut d, disorder(size + 1, size))? }
+}
+
+/// These sizes are those that the search changes at, and around where it stops looking for copies.
+test "goes around with little memory, whatever the size" {
+    let (c, d) = (Compressor.new(), Decompressor.new())
+    for size in [0u64, 1, 31, 63, 64, 65, 66, 95, 96, 97, 127, 1023, 1025, 4097, 20_000, 39_999, 40_000, 40_001] {
+        let same = words(size + 7, size)
+        same.truncate(size / 2)
+        let twice = same.view_of().to_vec()
+        twice.push_bytes(same)
+        let text = words(size + 1, size)
+        text.truncate(size)
+        for bytes in [Vec.filled(size, 7u8), text, disorder(size + 1, size), twice] { goes_around_saving(mut c, mut d, bytes)? }
+    }
+}
+
+test "goes around with little memory: the same again from near and from far" {
+    let (c, d) = (Compressor.new(), Decompressor.new())
+    for period in [1u64, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 33, 257, 258, 259, 4095, 4096, 4097, 4098, 8192, 32_767, 32_768, 32_769] {
+        let once = disorder(period, period)
+        let bytes: Vec<u8> = []
+        for i in 0..40_000u64 { bytes.push(once[i % period]) }
+        goes_around_saving(mut c, mut d, bytes)?
+        // With something that is never the same in between, and with the end of each length.
+        for i in 0..bytes.len() / 97 { bytes[i * 97] = (i * 31 + i / 256).to_u8() }
+        for less in 0..40u64 {
+            bytes.truncate(40_000 - less * 7)
+            goes_around_saving(mut c, mut d, bytes)?
+        }
+    }
+}
+
+/// As [[goes_around]], at the levels that save memory. What is kept from one input to the next one changes nothing.
+priv fn goes_around_saving(mut c: Compressor, mut d: Decompressor, bytes: [u8]) fails { Error } {
+    for (level, format) in [(2u8, Format.Zlib), (3, .Deflate), (4, .Gzip)] {
+        let options = EncodeOptions { level: Level(level), format, saves_memory: true }
+        let packed: Vec<u8> = [9]
+        let size = compress_into(bytes, mut packed, options)
+        assert packed[0] == 9 && packed.len() == size + 1 && size <= compress_bound(bytes.len(), format)
+        let again: Vec<u8> = [9]
+        assert c.compress_into(bytes, mut again, options) == size && again == packed
+        let out: Vec<u8> = []
+        let _ = d.decompress_into(packed.view_of()[1..], format, bytes.len(), mut out)?
+        assert out.view_of() == bytes
+        if format == .Gzip { assert is_opened(packed.view_of()[1..], bytes) }
+    }
 }
 
 test "never takes much more than what there was" {

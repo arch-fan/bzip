@@ -1,0 +1,225 @@
+/// The search of a short input when there is memory to save.
+///
+/// The system gives the memory that nobody has written to a page at a time, and for a few kilobytes that takes longer than to compress them. So
+/// this search needs little of it: it reads the input where it is, goes from a copy to the next one, and leaves only the tokens. When the memory
+/// was used before, [[Fast]] takes less.
+namespace bzip.deflate
+
+/// The longest input that it is for. They are all in one block. In a program that has just started it still takes less than [[Fast]] with this
+/// many bytes, and in one that goes on, up to some 12 KB if each one has memory of its own.
+priv const MOST_SHORT: u64 = 40_000
+/// How many places with the same hash the table has, from the last one on.
+priv const PLACES: u64 = 4
+/// What there has to be after a place to look at it: the comparisons read on without asking.
+priv const REST: u64 = 32
+/// How many bytes are compared at once.
+priv const AT_ONCE: u64 = 16
+/// How far, minus 1, a copy of only four bytes can be: from farther away it takes as much as they do.
+priv const NEAR: u32 = 4096
+/// The least that is a copy, as [[rate]] says it.
+priv const WORTH_IT: u32 = 4 << 16 | (0xffff - NEAR)
+/// How many tokens more there is room for each time, which is a page.
+priv const MORE: u64 = 1024
+/// How many of them there has to be room for besides those of the literals before a place: the ones that [[Short.go]] goes on by, a copy, those
+/// that [[spell_run]] writes in vain and the last ones.
+priv const ASIDE: u64 = REST + 32
+
+/// Whether an input of `size` bytes is for this search.
+fn is_short(options: bzip.EncodeOptions, size: u64) -> bool {
+    options.saves_memory && options.level > 1 && engine_of(options) == .Fast && size > 2 * REST && size <= MOST_SHORT
+}
+
+/// Compresses all of `data`, which is the whole input, to the end of `out`.
+@inline(never)
+@overflow(wrap)
+fn compress_short(data: [u8], mut out: Vec<u8>) {
+    let entries = 1u64 << std.num.clamp(place_bits(data.len()) - 2, 8, 13)
+    // The table, and the tokens after it. There is room for all that there can be, but only what they take is written to.
+    let room: Vec<u32> = Vec.with_capacity(entries + data.len() / 2 + 2 * MORE)
+    grow(mut room, entries, ZEROS)
+    let s = Short { at: 1, after: 0, made: entries }
+    loop {
+        grow(mut room, s.made + (s.at - s.after) / 2 + ASIDE + MORE, ZEROS)
+        let view = room.view_of_mut()
+        if s.go(data, entries, mut view) { break }
+    }
+    let halves = Halves.new()
+    halves.count(room[entries..s.made])
+    let pen = Pen.new(false)
+    pen.block(room[entries..s.made], halves.symbols(), data, data.len(), true, mut out)
+    pen.end(mut out)
+}
+
+/// Where the search is, where the last copy ends, and where the next token goes.
+@derive(Copy)
+priv struct Short {
+    at: u64
+    after: u64
+    made: u64
+}
+
+/// Four bytes, as a number that is another one for any others. Its highest bits are their hash.
+@inline(always)
+@overflow(wrap)
+priv fn mixed(bytes: u32) -> u32 { bytes * 0x9e37_79b1 }
+
+/// Where in the table the places with that hash start.
+@inline(always)
+@overflow(wrap)
+priv fn slot_of(mix: u32, entries: u64) -> u64 { (mix.to_u64() * entries >> 32) & ~(PLACES - 1) }
+
+/// Puts a place in the table instead of the oldest one with its hash. An entry says at once which bytes they are and where: `mix` plus the place.
+@inline(always)
+@overflow(wrap)
+priv fn put(mut room: [u32], slot: u64, old: simd<u32, 4>, entry: u32) {
+    std.simd.u32x4.from_array([entry, old.lane(0), old.lane(1), old.lane(2)]).store_slice(mut room, slot)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn leave(data: [u8], entries: u64, mut room: [u32], at: u64) {
+    let mix = mixed(std.bytes.load_u32_le(data, at))
+    let slot = slot_of(mix, entries)
+    put(mut room, slot, std.simd.u32x4.load_slice(room, slot), mix + at.to_u32())
+}
+
+/// How far, minus 1, the places of those entries are from that of `entry`. If the bytes are others, it is nearly always more than any copy.
+@inline(always)
+@overflow(wrap)
+priv fn backs_of(entry: u32, old: simd<u32, 4>) -> simd<u32, 4> { std.simd.u32x4.splat(entry - 1) - old }
+
+@inline(always)
+@overflow(wrap)
+priv fn backs_at(data: [u8], entries: u64, room: [u32], at: u64) -> simd<u32, 4> {
+    let mix = mixed(std.bytes.load_u32_le(data, at))
+    backs_of(mix + at.to_u32(), std.simd.u32x4.load_slice(room, slot_of(mix, entries)))
+}
+
+@inline(always)
+priv fn is_any_near(backs: simd<u32, 4>, limit: u32) -> bool { (backs < std.simd.u32x4.splat(limit)).any() }
+
+/// The best copy of what is at `at`: how many bytes it is, [[AT_ONCE]] at most, from bit 16 on, and below it more the nearer it is. Those that
+/// are too far are looked at one byte before, which is as good as any other place.
+@inline(always)
+@overflow(wrap)
+priv fn best_of(data: [u8], at: u64, backs: simd<u32, 4>, limit: u32) -> u32 {
+    let near = std.simd.u32x4.select(backs < std.simd.u32x4.splat(limit), backs, std.simd.u32x4.splat(0))
+    let own = std.simd.u8x16.load_slice(data, at)
+    std.num.max(
+        std.num.max(rate(data, at, own, near.lane(0)), rate(data, at, own, near.lane(1))),
+        std.num.max(rate(data, at, own, near.lane(2)), rate(data, at, own, near.lane(3))),
+    )
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn rate(data: [u8], at: u64, own: simd<u8, 16>, back: u32) -> u32 {
+    let other = std.simd.u8x16.load_slice(data, at - 1 - back.to_u64())
+    ((other == own).bitmask() + 1).trailing_zeros() << 16 | (0xffff ^ back)
+}
+
+/// How many bytes are the same in both places, if the first [[AT_ONCE]] are, and `most` at most.
+@inline(never)
+@overflow(wrap)
+priv fn length_from(data: [u8], from: u64, at: u64, most: u64) -> u64 {
+    let n = AT_ONCE
+    while n < most {
+        let differ = std.bytes.load_u64_le(data, from + n) ^ std.bytes.load_u64_le(data, at + n)
+        if differ != 0 { return std.num.min(n + (differ.trailing_zeros() >> 3), most) }
+        n += 8
+    }
+    most
+}
+
+/// Makes the tokens of `data` after the `entries` of the table. Returns whether they are all, or there has to be more room for them.
+@inline(never)
+@overflow(wrap)
+priv fn Short.go(mut s: Short, data: [u8], entries: u64, mut room: [u32]) -> bool {
+    if room.len() < entries || data.len() < REST { return true }
+    let end = data.len() - REST
+    let (at, after, made) = (s.at, s.after, s.made)
+    while at < end {
+        if made + (at - after) / 2 + ASIDE > room.len() {
+            s.at = at
+            s.after = after
+            s.made = made
+            return false
+        }
+        let limit = std.num.min(WINDOW, at).to_u32()
+        let mix = mixed(std.bytes.load_u32_le(data, at))
+        let slot = slot_of(mix, entries)
+        let old = std.simd.u32x4.load_slice(room, slot)
+        let entry = mix + at.to_u32()
+        put(mut room, slot, old, entry)
+        let backs = backs_of(entry, old)
+        let best = if is_any_near(backs, limit) { best_of(data, at, backs, limit) } else { 0 }
+        if best < WORTH_IT {
+            // Where there has been none for long, fewer places are looked at.
+            at += 1 + if best == 0 { std.num.min(at - after >> 6, 16) } else { 0 }
+            continue
+        }
+        if best >> 16 < 16 {
+            // There can be a longer one in the next place, for one literal more.
+            let next_backs = backs_at(data, entries, room, at + 1)
+            if is_any_near(next_backs, limit) {
+                let next = best_of(data, at + 1, next_backs, limit)
+                if next >> 16 > best >> 16 {
+                    at += 1
+                    best = next
+                }
+            }
+        }
+        if best >> 16 < 16 {
+            // And where its last bytes were with what comes after them.
+            let last_backs = backs_at(data, entries, room, at + (best >> 16).to_u64() - 2)
+            if is_any_near(last_backs, limit) {
+                let other = best_of(data, at, last_backs, limit)
+                if other >> 16 > best >> 16 { best = other }
+            }
+        }
+        let length = (best >> 16).to_u64()
+        let back = (0xffff ^ (best & 0xffff)).to_u64()
+        if length == AT_ONCE { length = length_from(data, at - 1 - back, at, std.num.min(LONGEST, data.len() - 8 - at)) }
+        // It can have started before.
+        while at > after && back + 1 < at && data[at - 1] == data[at - 2 - back] && length < LONGEST {
+            at -= 1
+            length += 1
+        }
+        made = spell_run(data, after, at - after, mut room, made)
+        room[made] = copy_token(length.to_u32(), back.to_u32())
+        made += 1
+        // Of its places only the first ones and the last ones go in the table: hardly any copy starts at another.
+        after = at + length
+        leave(data, entries, mut room, at + 1)
+        leave(data, entries, mut room, at + 2)
+        leave(data, entries, mut room, after - 2)
+        leave(data, entries, mut room, after - 1)
+        at = after
+    }
+    if after < end { made = spell_run(data, after, end - after, mut room, made) }
+    for i in std.num.max(after, end)..data.len() {
+        room[made] = data[i].to_u32()
+        made += 1
+    }
+    s.made = made
+    true
+}
+
+/// Makes the tokens of the `n` literals from `at` on, two in each one, and returns where they end. Writes up to eight of them in vain.
+@inline(always)
+@overflow(wrap)
+priv fn spell_run(data: [u8], at: u64, n: u64, mut tokens: [u32], made: u64) -> u64 {
+    let pairs = std.simd.u8x32.from_array(PAIRS)
+    let mark = std.simd.u32x8.splat(PAIR)
+    let i: u64 = 0
+    loop {
+        let two = std.simd.u32x8.from_u8_bits(std.simd.u8x32.swizzle(twice(std.simd.u8x16.load_slice(data, at + i)), pairs))
+        std.simd.u32x8.store_slice(two | mark, mut tokens, made + i / 2)
+        i += 16
+        if i >= n { break }
+    }
+    // The last one if they are odd. If not, what is written is after them.
+    let odd = n & 1
+    tokens[made + n / 2] = data[at + n - odd].to_u32()
+    made + n / 2 + odd
+}

@@ -44,14 +44,18 @@ pub enum Job {
     MemoryGiven
 }
 
-/// Every way to compress: each level, and without copies.
+/// Every way to compress: each level, without copies, and with little memory.
 fn all_ways() -> Vec<bzip.EncodeOptions> {
     let all: Vec<bzip.EncodeOptions> = [.{ level: bzip.Level(level) } for level in bzip.MIN_LEVEL..bzip.MAX_LEVEL + 1]
     all.push(.{ copies: false })
+    all.push(.{ level: 4, saves_memory: true })
     all
 }
 
-fn name_of(options: bzip.EncodeOptions) -> str { if options.copies { "level ${options.level}" } else { "without copies" } }
+fn name_of(options: bzip.EncodeOptions) -> str {
+    if !options.copies { return "without copies" }
+    "level ${options.level}${if options.saves_memory { " with little memory" } else { "" }}"
+}
 
 /// Every case, in the order of the report.
 fn all_cases() -> Vec<Case> needs { std.sys.Fs } fails { Failed } {
