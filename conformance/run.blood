@@ -28,7 +28,7 @@ priv fn run_file(input: [u8]) needs { Others, std.tasks.Tasks } fails { Failed }
     for way in all_ways() {
         let options: bzip.EncodeOptions = .{ format: FORMATS[way.level.to_u64() % 3], ..way }
         let stream: Vec<u8> = []
-        let _ = c.compress_into(input, options, mut stream)
+        let _ = c.compress_into(input, mut stream, options)
         check_opens(stream, options.format, input) catch { Failed { why } => fail Failed { why: "${name_of(way)}: $why" } }
     }
 }

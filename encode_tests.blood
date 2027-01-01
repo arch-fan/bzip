@@ -11,7 +11,7 @@ fn all_ways() -> Vec<EncodeOptions> {
 fn goes_around(mut c: Compressor, mut d: Decompressor, bytes: [u8]) fails { Error } {
     for options in all_ways() {
         let gz: Vec<u8> = [9]
-        let size = c.compress_into(bytes, options, mut gz)
+        let size = c.compress_into(bytes, mut gz, options)
         assert gz[0] == 9 && gz.len() == size + 1 && size <= compress_bound(bytes.len(), .Gzip)
         let out: Vec<u8> = []
         let _ = d.decompress_into(gz.view_of()[1..], .Gzip, bytes.len(), mut out)?
@@ -183,13 +183,13 @@ test "what was compressed before changes nothing" {
         for options in all_ways() {
             let (first, second): (Vec<u8>, Vec<u8>) = ([], [])
             let new = Compressor.new()
-            let _ = used.compress_into(bytes, options, mut first)
-            let _ = new.compress_into(bytes, options, mut second)
+            let _ = used.compress_into(bytes, mut first, options)
+            let _ = new.compress_into(bytes, mut second, options)
             assert first.view_of() == second.view_of()
         }
-        let _ = used.compress_into(disorder(size, 20_000), .standard(), mut [])
+        let _ = used.compress_into(disorder(size, 20_000), mut [], .standard())
         // This leaves it with all the levels in what they do for what repeats itself.
-        for options in all_ways() { let _ = used.compress_into(Vec.filled(20_000, 0u8), options, mut []) }
+        for options in all_ways() { let _ = used.compress_into(Vec.filled(20_000, 0u8), mut [], options) }
     }
 }
 
@@ -211,7 +211,7 @@ test "what repeats itself takes little" {
         let bytes: Vec<u8> = []
         for i in 0..300_000u64 { bytes.push(once[i % period]) }
         for level in MIN_LEVEL + 1..MAX_LEVEL + 1 {
-            assert c.compress_into(bytes, EncodeOptions { level: Level(level) }, mut []) <= most
+            assert c.compress_into(bytes, mut [], EncodeOptions { level: Level(level) }) <= most
         }
     }
 }
@@ -229,7 +229,7 @@ test "level 0 goes straight to a slice, in whatever size" {
             let n = room.len()
             assert c.compress_to_slice(bytes, options, mut room[..n]) == .Some(n)
             let whole: Vec<u8> = []
-            assert c.compress_into(bytes, options, mut whole) == n
+            assert c.compress_into(bytes, mut whole, options) == n
             assert whole == room
             let opened: Vec<u8> = []
             assert d.decompress_into(room.view_of(), format, size, mut opened)? == size

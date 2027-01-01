@@ -30,7 +30,7 @@ let same = bzip.decompress(packed, 1 << 30)?
 // Another level and another format, to a new vector or at the end of one.
 let options = bzip.EncodeOptions { level: 9, format: .Zlib }
 let small = bzip.compress_with_options(data, options)
-let size = bzip.compress_into(data, options, mut out)
+let size = bzip.compress_into(data, mut out, options)
 ```
 
 Compressing cannot fail. A level over 12 does not compile, and a number that is only known when the program runs has to be
@@ -52,7 +52,7 @@ let packer = bzip.Compressor.new()
 let opener = bzip.Decompressor.new()
 for page in pages {
     let packed: Vec<u8> = []
-    let _ = packer.compress_into(page, bzip.EncodeOptions { level: 4 }, mut packed)
+    let _ = packer.compress_into(page, mut packed, bzip.EncodeOptions { level: 4 })
     let back: Vec<u8> = []
     let _ = opener.decompress_into(packed, .Gzip, page.len(), mut back)?
 }
