@@ -262,14 +262,14 @@ pub fn compress(input: [u8]) -> Vec<u8> { compress_with_options(input, EncodeOpt
 /// Compresses `input` with `options`.
 pub fn compress_with_options(input: [u8], options: EncodeOptions) -> Vec<u8> {
     let out: Vec<u8> = []
-    let _ = compress_into(input, options, mut out)
+    let _ = compress_into(input, mut out, options)
     out
 }
 
 /// Appends to `out` what [[compress_with_options]] returns, and returns how many bytes that is.
-pub fn compress_into(input: [u8], options: EncodeOptions, mut out: Vec<u8>) -> u64 {
+pub fn compress_into(input: [u8], mut out: Vec<u8>, options: EncodeOptions = EncodeOptions {}) -> u64 {
     let c = new_compressor(true)
-    c.compress_into(input, options, mut out)
+    c.compress_into(input, mut out, options)
 }
 
 /// What [[compress_with_options]] returns, by several threads, for large inputs: they share it out in pieces of a megabyte, and the output is up to
@@ -300,7 +300,7 @@ pub fn Compressor.new() -> Compressor { new_compressor(false) }
 priv fn new_compressor(is_for_one: bool) -> Compressor { Compressor { deflater: bzip.deflate.new_deflater(is_for_one), rest: [] } }
 
 /// Appends to `out` what `input` compresses to, and returns how many bytes that is.
-pub fn Compressor.compress_into(mut c: Compressor, input: [u8], options: EncodeOptions, mut out: Vec<u8>) -> u64 {
+pub fn Compressor.compress_into(mut c: Compressor, input: [u8], mut out: Vec<u8>, options: EncodeOptions = EncodeOptions {}) -> u64 {
     let before = out.len()
     bzip.frame.write_header(options, mut out)
     let deflater = c.deflater.view_of_mut()

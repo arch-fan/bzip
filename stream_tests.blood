@@ -97,10 +97,10 @@ priv fn with_everything(bytes: [u8]) -> Vec<u8> {
     out.push_bytes("a name\0and a comment\0")
     let sum = std.hash.crc32(out.view_of())
     out.push_u16_le(sum.to_u16())
-    let _ = compress_into(bytes, EncodeOptions { format: .Deflate }, mut out)
+    let _ = compress_into(bytes, mut out, EncodeOptions { format: .Deflate })
     out.push_u32_le(std.hash.crc32(bytes))
     out.push_u32_le(bytes.len().to_u32())
-    let _ = compress_into(bytes, EncodeOptions.standard(), mut out)
+    let _ = compress_into(bytes, mut out)
     out.push_bytes([0, 0, 0])
     out
 }
