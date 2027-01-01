@@ -253,7 +253,7 @@ pub struct EncodeOptions {
     pub size_hint: u64 = 0
     /// Whether an input of up to 40 KB that is given whole, at levels 2 to 4, is compressed with half of the memory. It is for a program that
     /// compresses one and ends, where waiting for the system to give the memory is most of the time. With a [[Compressor]] that is kept it takes
-    /// longer.
+    /// longer. It changes nothing in an [[Encoder]], nor with several threads.
     pub saves_memory: bool = false
 }
 
@@ -293,9 +293,10 @@ pub fn compress_into(input: [u8], mut out: Vec<u8>, options: EncodeOptions = Enc
 /// provide { std.sys.Host, std.tasks.PoolTasks } { run()? }
 /// ```
 pub fn compress_parallel(input: [u8], options: EncodeOptions) -> Vec<u8> needs { std.tasks.Tasks } {
+    let own = bzip.parallel.options_of(options)
     // A single piece is for a single thread.
-    if input.len() <= bzip.parallel.piece_size(options) { return compress_with_options(input, options) }
-    bzip.parallel.compress(input, options)
+    if input.len() <= bzip.parallel.piece_size(own) { return compress_with_options(input, own) }
+    bzip.parallel.compress(input, own)
 }
 
 /// The most bytes that an input of `size` bytes compresses to, at any level, if it is whole: a few more than it has.

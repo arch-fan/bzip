@@ -10,7 +10,7 @@ namespace bzip.deflate
 priv const MOST_SHORT: u64 = 40_000
 /// How many places with the same hash the table has, from the last one on.
 priv const PLACES: u64 = 4
-/// What there has to be after a place to look at it: the comparisons read on without asking.
+/// What there has to be after a place to look at it: the comparisons read on without asking. So what has no more than this is all literals.
 priv const REST: u64 = 32
 /// How many bytes are compared at once.
 priv const AT_ONCE: u64 = 16
@@ -18,6 +18,8 @@ priv const AT_ONCE: u64 = 16
 priv const NEAR: u32 = 4096
 /// The least that is a copy, as [[rate]] says it.
 priv const WORTH_IT: u32 = 4 << 16 | (0xffff - NEAR)
+/// How many places more are left out at once, at most, where there has been no copy for long.
+priv const MOST_LEFT_OUT: u64 = 16
 /// How many tokens more there is room for each time, which is a page.
 priv const MORE: u64 = 1024
 /// How many of them there has to be room for besides those of the literals before a place: the ones that [[Short.go]] goes on by, a copy, those
@@ -26,14 +28,14 @@ priv const ASIDE: u64 = REST + 32
 
 /// Whether an input of `size` bytes is for this search.
 fn is_short(options: bzip.EncodeOptions, size: u64) -> bool {
-    options.saves_memory && options.level > 1 && engine_of(options) == .Fast && size > 2 * REST && size <= MOST_SHORT
+    options.saves_memory && options.level > 1 && engine_of(options) == .Fast && size <= MOST_SHORT
 }
 
 /// Compresses all of `data`, which is the whole input, to the end of `out`.
 @inline(never)
 @overflow(wrap)
 fn compress_short(data: [u8], mut out: Vec<u8>) {
-    let entries = 1u64 << std.num.clamp(place_bits(data.len()) - 2, 8, 13)
+    let entries = 1u64 << std.num.clamp(place_bits(std.num.max(data.len(), 4)) - 2, 8, 13)
     // The table, and the tokens after it. There is room for all that there can be, but only what they take is written to.
     let room: Vec<u32> = Vec.with_capacity(entries + data.len() / 2 + 2 * MORE)
     grow(mut room, entries, ZEROS)
@@ -135,8 +137,8 @@ priv fn length_from(data: [u8], from: u64, at: u64, most: u64) -> u64 {
 @inline(never)
 @overflow(wrap)
 priv fn Short.go(mut s: Short, data: [u8], entries: u64, mut room: [u32]) -> bool {
-    if room.len() < entries || data.len() < REST { return true }
-    let end = data.len() - REST
+    if room.len() < entries { return true }
+    let end = data.len().saturating_sub(REST)
     let (at, after, made) = (s.at, s.after, s.made)
     while at < end {
         if made + (at - after) / 2 + ASIDE > room.len() {
@@ -155,7 +157,14 @@ priv fn Short.go(mut s: Short, data: [u8], entries: u64, mut room: [u32]) -> boo
         let best = if is_any_near(backs, limit) { best_of(data, at, backs, limit) } else { 0 }
         if best < WORTH_IT {
             // Where there has been none for long, fewer places are looked at.
-            at += 1 + if best == 0 { std.num.min(at - after >> 6, 16) } else { 0 }
+            let left_out = if best == 0 { std.num.min(at - after >> 6, MOST_LEFT_OUT) } else { 0 }
+            if left_out == MOST_LEFT_OUT {
+                // If only those went in the table, what comes again would be found only from some distances. With one in each eight, as these are
+                // not so far apart as those that are looked at, some place of it meets another whatever the distance.
+                leave(data, entries, mut room, at & ~15)
+                leave(data, entries, mut room, (at & ~15) + 8)
+            }
+            at += 1 + left_out
             continue
         }
         if best >> 16 < 16 {
@@ -191,7 +200,8 @@ priv fn Short.go(mut s: Short, data: [u8], entries: u64, mut room: [u32]) -> boo
         // Of its places only the first ones and the last ones go in the table: hardly any copy starts at another.
         after = at + length
         leave(data, entries, mut room, at + 1)
-        leave(data, entries, mut room, at + 2)
+        // In one of four bytes, it is the same as the next one.
+        if length > 4 { leave(data, entries, mut room, at + 2) }
         leave(data, entries, mut room, after - 2)
         leave(data, entries, mut room, after - 1)
         at = after

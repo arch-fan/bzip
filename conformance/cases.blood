@@ -44,10 +44,16 @@ pub enum Job {
     MemoryGiven
 }
 
-/// Every way to compress: each level, without copies, and with little memory.
+/// Every way to compress: each level, and without copies.
 fn all_ways() -> Vec<bzip.EncodeOptions> {
     let all: Vec<bzip.EncodeOptions> = [.{ level: bzip.Level(level) } for level in bzip.MIN_LEVEL..bzip.MAX_LEVEL + 1]
     all.push(.{ copies: false })
+    all
+}
+
+/// The same, and with little memory, which is only for what is given whole.
+fn whole_ways() -> Vec<bzip.EncodeOptions> {
+    let all = all_ways()
     all.push(.{ level: 4, saves_memory: true })
     all
 }

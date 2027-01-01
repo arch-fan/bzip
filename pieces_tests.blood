@@ -52,6 +52,20 @@ test "several threads compress in pieces to what they do at once" {
     }
 }
 
+/// The last piece can be as short as an input that is for that.
+test "to save memory changes nothing with several threads" {
+    provide { std.tasks.PoolTasks } {
+        let bytes = words(5, bzip.parallel.PIECE + 20_000)
+        for size in [20_000u64, bzip.parallel.PIECE + 20_000] {
+            let some = bytes.view_of()[..size]
+            let options = EncodeOptions { level: Level(4) }
+            let want = compress_parallel(some, options)
+            assert compress_parallel(some, EncodeOptions { saves_memory: true, ..options }) == want
+            assert pack_in_pieces(some, EncodeOptions { saves_memory: true, ..options }, [], size, size) == want
+        }
+    }
+}
+
 test "several threads compress one byte at a time" {
     provide { std.tasks.PoolTasks } {
         let bytes = of_three_kinds().view_of()[500_000..500_000 + bzip.parallel.PIECE + 9].to_vec()
