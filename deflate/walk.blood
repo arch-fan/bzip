@@ -235,7 +235,7 @@ fn spell_bytes(around: [u8], at: u64, n: u64, mut tokens: [u32], made: u64) -> u
     let mark = std.simd.u32x8.splat(PAIR)
     let i: u64 = 0
     loop {
-        let two = words(std.simd.u8x32.swizzle(twice(std.simd.u8x16.load(around, BEFORE + (at + i & (PART - 1)))), pairs))
+        let two = std.simd.u32x8.from_u8_bits(std.simd.u8x32.swizzle(twice(std.simd.u8x16.load(around, BEFORE + (at + i & (PART - 1)))), pairs))
         std.simd.u32x8.store_slice(two | mark, mut tokens, made + i / 2)
         i += 16
         if i >= n { break }

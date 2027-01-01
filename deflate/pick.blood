@@ -245,18 +245,11 @@ priv fn cost_up_to(
 
 /// 16 of 16 bits as four of 64.
 @inline(always)
-priv fn whole(x: simd<u16, 16>) -> simd<u64, 4> {
-    let bytes = [0u8; 32]
-    std.simd.u16x16.store(x, mut bytes, 0)
-    std.simd.u64x4.load(bytes, 0)
-}
+priv fn whole(x: simd<u16, 16>) -> simd<u64, 4> { std.simd.u64x4.from_u8_bits(std.simd.u16x16.to_u8_bits(x)) }
 
 @inline(always)
 priv fn swapped(x: simd<u16, 16>, how: [u8; 32]) -> simd<u16, 16> {
-    let bytes = [0u8; 32]
-    std.simd.u16x16.store(x, mut bytes, 0)
-    let all = std.simd.u8x32.swizzle(std.simd.u8x32.load(bytes, 0), std.simd.u8x32.from_array(how))
-    std.simd.u16x16.load(std.simd.u8x32.to_array(all), 0)
+    std.simd.u16x16.from_u8_bits(std.simd.u8x32.swizzle(std.simd.u16x16.to_u8_bits(x), std.simd.u8x32.from_array(how)))
 }
 
 /// Goes to the end of that copy, or some literals on if there is none near. There are `start` bytes before the part.

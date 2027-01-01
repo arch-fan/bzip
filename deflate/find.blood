@@ -194,11 +194,11 @@ priv fn Slots.hash(mut s: Slots, around: [u8], from: u64, start: u64, bits: u64,
     let i: u64 = 0
     while i < STRIDE {
         let bytes = twice(std.simd.u8x16.load(around, inside(from + i)))
-        let four = words(std.simd.u8x32.swizzle(bytes, windows))
+        let four = std.simd.u32x8.from_u8_bits(std.simd.u8x32.swizzle(bytes, windows))
         let less = if key == 3 { four << std.simd.u32x8.splat(8) } else { four }
         let mixed = less * std.simd.u32x8.splat(TIMES)
         // The 6 bits above, which say the page, are those of the short key.
-        let more = mixed ^ words(std.simd.u8x32.swizzle(bytes, next)) * std.simd.u32x8.splat(0x85eb_ca77) >> std.simd.u32x8.splat(6)
+        let more = mixed ^ std.simd.u32x8.from_u8_bits(std.simd.u8x32.swizzle(bytes, next)) * std.simd.u32x8.splat(0x85eb_ca77) >> std.simd.u32x8.splat(6)
         std.simd.u32x8.store(mixed >> rest | one, mut s.short, i * 4)
         // The 16 bits below of what is multiplied and of the product say the same.
         std.simd.u32x8.store((less << half) + place, mut s.short_entries, i * 4)
@@ -391,11 +391,11 @@ priv fn mix(around: [u8], from: u64, key: u64) -> simd<u32, 8> { mix_from(around
 priv fn mix_from(around: [u8], from: u64, key: u64) -> simd<u32, 8> {
     let windows = std.simd.u8x32.from_array(WINDOWS)
     let bytes = twice(std.simd.u8x16.load(around, from))
-    let four = words(std.simd.u8x32.swizzle(bytes, windows))
+    let four = std.simd.u32x8.from_u8_bits(std.simd.u8x32.swizzle(bytes, windows))
     if key == 3 { four = four << std.simd.u32x8.splat(8) }
     let mixed = four * std.simd.u32x8.splat(TIMES)
     if key > 4 {
-        mixed = mixed + words(std.simd.u8x32.swizzle(bytes, windows + std.simd.u8x32.splat((key - 4).to_u8()))) * std.simd.u32x8.splat(0x85eb_ca77)
+        mixed = mixed + std.simd.u32x8.from_u8_bits(std.simd.u8x32.swizzle(bytes, windows + std.simd.u8x32.splat((key - 4).to_u8()))) * std.simd.u32x8.splat(0x85eb_ca77)
     }
     mixed
 }
@@ -520,10 +520,7 @@ priv const FIFTHS: [u8; 32] = [
 /// The products of the halves of each 32 bits, together.
 @inline(always)
 priv fn products(bytes: simd<u8, 32>, times: simd<i16, 16>) -> simd<u32, 8> {
-    let sums = std.simd.i16x16.madd(std.simd.i16x16.load(std.simd.u8x32.to_array(bytes), 0), times)
-    let out = [0u8; 32]
-    std.simd.i32x8.store(sums, mut out, 0)
-    std.simd.u32x8.load(out, 0)
+    std.simd.u32x8.from_u8_bits(std.simd.i32x8.to_u8_bits(std.simd.i16x16.madd(std.simd.i16x16.from_u8_bits(bytes), times)))
 }
 
 /// The slot of each one of the next [[STRIDE]] places, and what to leave there.
@@ -537,10 +534,10 @@ priv fn hash(
     let i: u64 = 0
     while i < STRIDE {
         let bytes = twice(std.simd.u8x16.load(around, inside(from + i)))
-        let four = words(std.simd.u8x32.swizzle(bytes, windows))
+        let four = std.simd.u32x8.from_u8_bits(std.simd.u8x32.swizzle(bytes, windows))
         let mixed = if key == 3 { four << std.simd.u32x8.splat(8) } else { four }
         mixed = mixed * std.simd.u32x8.splat(TIMES)
-        if key > 4 { mixed = mixed + words(std.simd.u8x32.swizzle(bytes, next)) * std.simd.u32x8.splat(0x85eb_ca77) }
+        if key > 4 { mixed = mixed + std.simd.u32x8.from_u8_bits(std.simd.u8x32.swizzle(bytes, next)) * std.simd.u32x8.splat(0x85eb_ca77) }
         std.simd.u32x8.store(mixed >> std.simd.u32x8.splat(32 - bits.to_u32()), mut slots, i * 4)
         let place = start + std.simd.u32x8.splat(i.to_u32())
         std.simd.u32x8.store((mixed << std.simd.u32x8.splat(16)) + place, mut entries, i * 4)
@@ -571,10 +568,6 @@ priv fn both_of(first: simd<u8, 16>, second: simd<u8, 16>) -> simd<u8, 32> {
     }
     std.simd.u8x32.from_array(both)
 }
-
-/// The bytes, four at a time.
-@inline(always)
-fn words(bytes: simd<u8, 32>) -> simd<u32, 8> { std.simd.u32x8.load(std.simd.u8x32.to_array(bytes), 0) }
 
 /// How many bytes from `from` on are as those `far` before, up to the longest copy, if `known` are.
 @overflow(wrap)

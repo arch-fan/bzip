@@ -144,8 +144,8 @@ priv fn even_out(counts: [u32; 320], from: u64, to: u64, times: u32, mut evened:
         let base = std.simd.f32x8.splat(before)
         for (k, said) in [(0u64, first_said), (8u64, last_said)] {
             let sum = std.simd.u32x8.load_slice(sums, i + 1 + k) - std.simd.u32x8.splat(sums[i])
-            let own = as_floats(std.simd.u32x8.load_slice(logs, i + 1 + k) - std.simd.u32x8.splat(logs[i])) * part
-            let lost = std.simd.f32x8.fma(as_floats(sum), std.simd.f32x8.load_slice(LOGS_OF_MANY, k), own) - times_log(sum, std.simd.f32x8.splat(0.0))
+            let own = floats_of(std.simd.u32x8.load_slice(logs, i + 1 + k) - std.simd.u32x8.splat(logs[i])) * part
+            let lost = std.simd.f32x8.fma(floats_of(sum), std.simd.f32x8.load_slice(LOGS_OF_MANY, k), own) - times_log(sum, std.simd.f32x8.splat(0.0))
             let cost = base + said + lost
             let old = std.simd.f32x8.load_slice(least, i + 1 + k)
             let is_less = cost < old
@@ -163,14 +163,6 @@ priv fn even_out(counts: [u32; 320], from: u64, to: u64, times: u32, mut evened:
         for k in start..i { evened[k] = mean }
         i = start
     }
-}
-
-@inline(always)
-priv fn as_floats(x: simd<u32, 8>) -> simd<f32, 8> {
-    let xs = std.simd.u32x8.to_array(x)
-    let all = [0.0f32; 8]
-    for i in 0..8u64 { all[i] = xs[i].to_i32().to_f32() }
-    std.simd.f32x8.from_array(all)
 }
 
 /// Decides how to say the lengths. Returns how many bits that takes, with the first three of the block.

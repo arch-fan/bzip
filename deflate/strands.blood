@@ -183,11 +183,7 @@ priv fn nearby_of(ahead: [u8], ends: [u16], lane: u64) -> (simd<u16, 16>, simd<u
 
 /// Four of 64 bits as 16 of 16.
 @inline(always)
-priv fn quarters(x: simd<u64, 4>) -> simd<u16, 16> {
-    let bytes = [0u8; 32]
-    std.simd.u64x4.store(x, mut bytes, 0)
-    std.simd.u16x16.load(bytes, 0)
-}
+priv fn quarters(x: simd<u64, 4>) -> simd<u16, 16> { std.simd.u16x16.from_u8_bits(std.simd.u64x4.to_u8_bits(x)) }
 
 @inline(never)
 @overflow(wrap)
@@ -265,21 +261,13 @@ priv fn halves_of(symbol: simd<u8, 16>, near_halves: simd<u8, 16>, far_halves: s
 @inline(always)
 @overflow(wrap)
 priv fn doubled(halves: simd<u8, 16>) -> simd<u16, 16> {
-    let bytes = std.simd.u8x16.to_array(halves)
-    let all = [0u16; 16]
-    for k in 0..16u64 { all[k] = bytes[k].to_i8().to_i16().to_u16() }
-    let half = std.simd.u16x16.from_array(all)
-    half + half
+    let half = std.simd.i16x16.widen_i8(std.simd.i8x16.from_u8_bits(halves))
+    std.simd.u16x16.from_u8_bits(std.simd.i16x16.to_u8_bits(half + half))
 }
 
 /// Each byte in 16 bits.
 @inline(always)
-priv fn widened(x: simd<u8, 16>) -> simd<u16, 16> {
-    let bytes = std.simd.u8x16.to_array(x)
-    let all = [0u16; 16]
-    for k in 0..16u64 { all[k] = bytes[k].to_u16() }
-    std.simd.u16x16.from_array(all)
-}
+priv fn widened(x: simd<u8, 16>) -> simd<u16, 16> { std.simd.u16x16.from_u8_bits(std.simd.i16x16.to_u8_bits(std.simd.i16x16.widen_u8(x))) }
 
 /// Keeps the steps of the strands from `first` to `last`, which are in the block that was looked at now.
 @overflow(wrap)

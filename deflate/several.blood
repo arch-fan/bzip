@@ -508,14 +508,10 @@ priv fn settle_all(
 @inline(always)
 @overflow(wrap)
 priv fn length_symbols_of(length: simd<u8, 16>) -> simd<u8, 16> {
-    let words = [0u8; 16]
-    std.simd.u8x16.store(length, mut words, 0)
     // By 32 bits, without the bits of the next ones.
-    let whole = std.simd.u32x4.load(words, 0)
-    std.simd.u32x4.store(whole >> std.simd.u32x4.splat(2) & std.simd.u32x4.splat(0x3f3f_3f3f), mut words, 0)
-    let fours = std.simd.u8x16.load(words, 0)
-    std.simd.u32x4.store(whole >> std.simd.u32x4.splat(4) & std.simd.u32x4.splat(0x0f0f_0f0f), mut words, 0)
-    let sixteens = std.simd.u8x16.load(words, 0)
+    let whole = std.simd.u32x4.from_u8_bits(length)
+    let fours = std.simd.u32x4.to_u8_bits(whole >> std.simd.u32x4.splat(2) & std.simd.u32x4.splat(0x3f3f_3f3f))
+    let sixteens = std.simd.u32x4.to_u8_bits(whole >> std.simd.u32x4.splat(4) & std.simd.u32x4.splat(0x0f0f_0f0f))
     let one = std.simd.u8x16.select(length == std.simd.u8x16.splat(255), std.simd.u8x16.splat(1), std.simd.u8x16.splat(0))
     let symbol = std.simd.u8x16.swizzle(std.simd.u8x16.load(LENGTHS_ALONE, 0), length)
         | std.simd.u8x16.swizzle(std.simd.u8x16.load(LENGTHS_BY_FOURS, 0), fours)
