@@ -52,7 +52,12 @@ pub fn decompress_into(input: [u8], max_out: u64, mut out: Vec<u8>) -> u64 fails
 /// provide { std.sys.Host, std.tasks.PoolTasks } { run()? }
 /// ```
 pub fn decompress_parallel(input: [u8], format: Format, max_out: u64) -> Vec<u8> needs { std.tasks.Tasks } fails { Error } {
-    bzip.parallel.decompress(input, format, max_out)?
+    if bzip.parallel.decompress(input, format, max_out) is .Some(out) { return out }
+    // It is small, or something is wrong with it: one thread says what.
+    let out: Vec<u8> = []
+    let d = Decompressor.new()
+    let _ = d.decompress_into(input, format, max_out, mut out)?
+    out
 }
 
 /// Decompresses inputs that are whole. It keeps its tables from one to the next one, which with small ones is a good part of
@@ -273,7 +278,11 @@ pub fn compress_into(input: [u8], options: EncodeOptions, mut out: Vec<u8>) -> u
 /// ```blood
 /// provide { std.sys.Host, std.tasks.PoolTasks } { run()? }
 /// ```
-pub fn compress_parallel(input: [u8], options: EncodeOptions) -> Vec<u8> needs { std.tasks.Tasks } { bzip.parallel.compress(input, options) }
+pub fn compress_parallel(input: [u8], options: EncodeOptions) -> Vec<u8> needs { std.tasks.Tasks } {
+    // A single piece is for a single thread.
+    if input.len() <= bzip.parallel.piece_size(options) { return compress_with_options(input, options) }
+    bzip.parallel.compress(input, options)
+}
 
 /// The most bytes that an input of `size` bytes compresses to, at any level, if it is whole: a few more than it has.
 pub fn compress_bound(size: u64, format: Format) -> u64 { bzip.deflate.raw_size(size) + bzip.frame.size_around(format) }

@@ -180,27 +180,21 @@ priv enum Result {
 @derive(Copy)
 struct Shares { stretch: u64, tile: u64, strips: u64, has_flushes: bool, is_raw: bool }
 
-/// What `input` decompresses to, `max_out` bytes at most.
-fn decompress(input: [u8], format: bzip.Format, max_out: u64) -> Vec<u8> needs { std.tasks.Tasks } fails { bzip.Error } {
+/// What `input` decompresses to, `max_out` bytes at most, or none if it is small or anything is wrong with it.
+fn decompress(input: [u8], format: bzip.Format, max_out: u64) -> Option<Vec<u8>> needs { std.tasks.Tasks } {
     let threads = std.tasks.Tasks.width()
     let size = size_inside(input, format) ?? input.len() * 4
-    if threads > 1 && (input.len() > SMALL || size > SMALL_OUT) {
-        let ratio = size / input.len() + 1
-        // Whoever leaves one now and then leaves the first one here.
-        let has_flushes = bzip.inflate.find_flush(input, 0, FLUSHED * 8) is .Some(_)
-        // What takes less can be longer: with nothing to copy from before, and above all with nothing compressed.
-        let is_raw = size < input.len() / 2 * 3
-        let (parts, most): (u64, u64) = if is_raw { (4, LONG * 2) } else if has_flushes { (8, LONG) } else { (16, LONG) }
-        let stretch = std.num.clamp(std.num.min(input.len() / threads / parts, MUCH / ratio), SHORT, most)
-        // Those that wait for others before them are few, and each one is memory.
-        let shares = Shares { stretch, tile: TILE, strips: threads + (threads + 1) / 2, has_flushes, is_raw }
-        if share_out(input, format, max_out, shares) is .Some(out) { return out }
-    }
-    // It is small, or something is wrong with it: one thread says what.
-    let out: Vec<u8> = []
-    let d = bzip.Decompressor.new()
-    let _ = d.decompress_into(input, format, max_out, mut out)?
-    out
+    if threads <= 1 || input.len() <= SMALL && size <= SMALL_OUT { return .None }
+    let ratio = size / input.len() + 1
+    // Whoever leaves one now and then leaves the first one here.
+    let has_flushes = bzip.inflate.find_flush(input, 0, FLUSHED * 8) is .Some(_)
+    // What takes less can be longer: with nothing to copy from before, and above all with nothing compressed.
+    let is_raw = size < input.len() / 2 * 3
+    let (parts, most): (u64, u64) = if is_raw { (4, LONG * 2) } else if has_flushes { (8, LONG) } else { (16, LONG) }
+    let stretch = std.num.clamp(std.num.min(input.len() / threads / parts, MUCH / ratio), SHORT, most)
+    // Those that wait for others before them are few, and each one is memory.
+    let shares = Shares { stretch, tile: TILE, strips: threads + (threads + 1) / 2, has_flushes, is_raw }
+    share_out(input, format, max_out, shares)
 }
 
 /// The same by several threads, or none if anything is wrong.

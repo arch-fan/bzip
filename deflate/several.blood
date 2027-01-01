@@ -150,6 +150,7 @@ priv fn Several.find_in(mut s: Several, bytes: [u8], part: u64, gone: u64, size:
     let place = part * PART
     let copies = place * COPIES_OF_PLACE
     turn_bytes(around[BEFORE..BEFORE + PART], many, rows, mut s.bytes[place..place + PART])
+    let limits = limits_of(at, many, rows, left)
     // The short copies are not seen there.
     let last_row = rows + LONG_ENOUGH.to_u64()
     let to = rows
@@ -160,7 +161,7 @@ priv fn Several.find_in(mut s: Several, bytes: [u8], part: u64, gone: u64, size:
         look_for_longest(around, at, rows, start, some, s.finds[SIXTEEN * FINDS..(SIXTEEN + 1) * FINDS], s.links, s.depth, mut all[0])
         let last = SHORT_COPIES * PART
         let end = settle(
-            around, at, many, left, rows, start, to, mut all[0], mut s.nears[copies + last..copies + last + PART],
+            around, at, limits, rows, start, to, mut all[0], mut s.nears[copies + last..copies + last + PART],
             mut s.symbols[copies + last..copies + last + PART], mut s.ends[place..place + PART],
             mut s.length_symbols[place * LENGTHS_OF_LONG..(place + PART) * LENGTHS_OF_LONG],
         )
@@ -373,16 +374,32 @@ priv fn low_bytes(x: simd<u16, 16>) -> simd<u8, 16> {
     std.simd.u8x16.load(bytes, 0)
 }
 
+/// How near the copies of each strand have to be for their source not to be before the start of the input, and how long they can be, from its
+/// first row.
+@derive(Copy)
+priv struct Limits { leasts: [u16; 16], mosts: [u16; 16] }
+
+/// Those of the `many` strands of a part, of `rows` places each one, with `at` bytes before it and `left` ones from its start on.
+@overflow(wrap)
+priv fn limits_of(at: u64, many: u64, rows: u64, left: u64) -> Limits {
+    let limits = Limits { leasts: [0; 16], mosts: [0; 16] }
+    for k in 0..many {
+        limits.leasts[lane_of(k & 15) & 15] = WINDOW.saturating_sub(at + k * rows).to_u16()
+        limits.mosts[lane_of(k & 15) & 15] = std.num.min(left.saturating_sub(k * rows), WINDOW).to_u16()
+    }
+    limits
+}
+
 /// From the row `end` back to `start`, which copy each place has: the longest one of its own and the one of the next place, if it can start
-/// here too. No one ends more than `left` bytes after the start of the part. Returns the last row that one of them goes to.
+/// here too. They are as near and as long as `limits` lets them. Returns the last row that one of them goes to.
 @inline(never)
 @overflow(wrap)
 priv fn settle(
-    around: [u8], at: u64, many: u64, left: u64, rows: u64, start: u64, end: u64, mut r: Rows, mut nears: [u16], mut symbols: [u8],
-    mut ends: [u16], mut length_symbols: [u8],
+    around: [u8], at: u64, limits: Limits, rows: u64, start: u64, end: u64, mut r: Rows, mut nears: [u16], mut symbols: [u8], mut ends: [u16],
+    mut length_symbols: [u8],
 ) -> u64 {
     settle_all(
-        around, at, many, left, rows, start, end, mut r, mut nears[0..PART], mut symbols[0..PART], mut ends[0..PART],
+        around, at, limits, rows, start, end, mut r, mut nears[0..PART], mut symbols[0..PART], mut ends[0..PART],
         mut length_symbols[0..LENGTHS_OF_LONG * PART],
     )
 }
@@ -390,8 +407,8 @@ priv fn settle(
 @inline(always)
 @overflow(wrap)
 priv fn settle_all(
-    around: [u8], at: u64, many: u64, left: u64, rows: u64, start: u64, end: u64, mut r: Rows, mut nears: [u16], mut symbols: [u8],
-    mut ends: [u16], mut length_symbols: [u8],
+    around: [u8], at: u64, limits: Limits, rows: u64, start: u64, end: u64, mut r: Rows, mut nears: [u16], mut symbols: [u8], mut ends: [u16],
+    mut length_symbols: [u8],
 ) -> u64 {
     let logs = twice(std.simd.u8x16.from_array(LOGS))
     let nearest = twice(std.simd.u8x16.from_array(NEAREST_FOUR))
@@ -407,12 +424,6 @@ priv fn settle_all(
     let copy = std.simd.u16x16.from_array(r.copies)
     let near = std.simd.u16x16.from_array(r.copy_nears)
     let before = copy & backs
-    // How near the copies have to be for their source not to be before the start of the input, and how long they can be, from the first row.
-    let (leasts, mosts) = ([0u16; 16], [0u16; 16])
-    for k in 0..many {
-        leasts[lane_of(k & 15) & 15] = WINDOW.saturating_sub(at + k * rows).to_u16()
-        mosts[lane_of(k & 15) & 15] = std.num.min(left.saturating_sub(k * rows), WINDOW).to_u16()
-    }
     let lasts = zero
     let i = end
     while i > start {
@@ -427,7 +438,7 @@ priv fn settle_all(
         let on = same >> all16(8) | halves(evens >> half | odds & high) << all16(8)
         let behind = same & low
         let own_before = least_of(look_up(nearest, behind >> all16(4)), look_up(rest_of_them, behind & all16(15) | top))
-        let least = std.simd.u16x16.sat_sub(std.simd.u16x16.from_array(leasts), all16(i.to_u16()))
+        let least = std.simd.u16x16.sat_sub(std.simd.u16x16.from_array(limits.leasts), all16(i.to_u16()))
         let is_in = std.simd.u16x16.select(own_near < least, zero, full)
         let rest = own_near - least
         own_before = least_of(own_before, rest | (is_under(all16(7), rest) & full)) & is_in
@@ -470,7 +481,7 @@ priv fn settle_all(
             near = std.simd.u16x16.from_array(copy_nears)
             before = copy & backs
         }
-        let most = std.simd.u16x16.sat_sub(std.simd.u16x16.from_array(mosts), all16(i.to_u16()))
+        let most = std.simd.u16x16.sat_sub(std.simd.u16x16.from_array(limits.mosts), all16(i.to_u16()))
         let length = least_of(least_of(copy >> all16(LONG), all16(LONGEST.to_u16())), most)
         let is_none = length < all16(LONG_ENOUGH)
         lasts = most_of(lasts, std.simd.u16x16.select(is_none, zero, length + all16(i.to_u16())))
