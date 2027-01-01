@@ -1248,26 +1248,16 @@ fn most_of(a: simd<u16, 16>, b: simd<u16, 16>) -> simd<u16, 16> { std.simd.u16x1
 /// What the table has for the byte below of each one.
 @inline(always)
 priv fn look_up(table: simd<u8, 32>, at: simd<u16, 16>) -> simd<u16, 16> {
-    let bytes = [0u8; 32]
-    std.simd.u16x16.store(at, mut bytes, 0)
-    std.simd.u16x16.load(std.simd.u8x32.to_array(std.simd.u8x32.swizzle(table, std.simd.u8x32.load(bytes, 0))), 0)
+    std.simd.u16x16.from_u8_bits(std.simd.u8x32.swizzle(table, std.simd.u16x16.to_u8_bits(at)))
 }
 
 /// Eight of 32 bits as 16 of 16.
 @inline(always)
-fn halves(x: simd<u32, 8>) -> simd<u16, 16> {
-    let bytes = [0u8; 32]
-    std.simd.u32x8.store(x, mut bytes, 0)
-    std.simd.u16x16.load(bytes, 0)
-}
+fn halves(x: simd<u32, 8>) -> simd<u16, 16> { std.simd.u16x16.from_u8_bits(std.simd.u32x8.to_u8_bits(x)) }
 
 /// The other way around.
 @inline(always)
-priv fn pairs(x: simd<u16, 16>) -> simd<u32, 8> {
-    let bytes = [0u8; 32]
-    std.simd.u16x16.store(x, mut bytes, 0)
-    std.simd.u32x8.load(bytes, 0)
-}
+priv fn pairs(x: simd<u16, 16>) -> simd<u32, 8> { std.simd.u32x8.from_u8_bits(std.simd.u16x16.to_u8_bits(x)) }
 
 /// What the distances take.
 @inline(always)
@@ -1283,14 +1273,10 @@ priv fn far_price(near: simd<u16, 16>, fars: simd<u8, 32>, farther: simd<u8, 32>
 @overflow(wrap)
 fn symbol_of(near: simd<u16, 16>) -> simd<u16, 16> {
     let twice = pairs(~(near + near))
-    let evens = std.simd.u32x8.to_array(twice & std.simd.u32x8.splat(0xffff))
-    let odds = std.simd.u32x8.to_array(twice >> std.simd.u32x8.splat(16))
-    for i in 0..8u64 {
-        evens[i] = std.f32.to_bits(evens[i].to_i32().to_f32())
-        odds[i] = std.f32.to_bits(odds[i].to_i32().to_f32())
-    }
+    let evens = as_float(twice & std.simd.u32x8.splat(0xffff))
+    let odds = as_float(twice >> std.simd.u32x8.splat(16))
     let half = std.simd.u32x8.splat(22)
-    halves(std.simd.u32x8.from_array(evens) >> half | std.simd.u32x8.from_array(odds) >> half << std.simd.u32x8.splat(16))
+    halves(evens >> half | odds >> half << std.simd.u32x8.splat(16))
 }
 
 @inline(always)
@@ -1313,12 +1299,7 @@ priv fn cost_at(ahead: [u8], ends: [u8; 128], from: u64, piece: u64) -> u32 {
 
 /// The bits of each one as a float.
 @inline(always)
-priv fn as_float(x: simd<u32, 8>) -> simd<u32, 8> {
-    let xs = std.simd.u32x8.to_array(x)
-    let all = [0u32; 8]
-    for i in 0..8u64 { all[i] = std.f32.to_bits(xs[i].to_i32().to_f32()) }
-    std.simd.u32x8.from_array(all)
-}
+priv fn as_float(x: simd<u32, 8>) -> simd<u32, 8> { std.simd.f32x8.to_bits(floats_of(x)) }
 
 /// Counts how long the copy at `place` is, if it goes on after what was looked at, and again how many bytes before the place are the same.
 @inline(never)
