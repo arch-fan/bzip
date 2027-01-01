@@ -1112,16 +1112,14 @@ priv fn plan_from<IsFirst: Flag, IsRough: Flag, HasShort: Flag, HasTiny: Flag>(
             }
             before = copy & backs
         }
-        let (taken, with_copy) = costs_with(mut r, row, zero_place, !has_short, copy >> all16(LONG), far, lengths, longs, less_lengths, less_longs)
-        let taken_near = near
+        let length = leave_ends(mut r, copy >> all16(LONG))
+        let (short_near, short_taken, with_short) = (zero, zero, full)
         if has_short {
             // The short copies have few lengths, and all of them are tried: whole rows of costs, without those that are not so long.
-            let short_near = std.simd.u16x16.load_slice(r.short_nears, place)
+            short_near = std.simd.u16x16.load_slice(r.short_nears, place)
             let short_length = std.simd.u16x16.load_slice(r.short_numbers, place)
             let short_far = far_price(short_near, exact_fars, farther)
             let whole_rows = r.whole_costs[(r.shift + row) * 16..(r.shift + row) * 16 + 128]
-            let with_short = full
-            let short_taken = zero
             for length in 4..8u64 {
                 let price = short_far + std.simd.u16x16.load_slice(prices.of_length, length * 16)
                 let cost_there = std.simd.u16x16.load_slice(whole_rows, length * 16) + price
@@ -1129,6 +1127,16 @@ priv fn plan_from<IsFirst: Flag, IsRough: Flag, HasShort: Flag, HasTiny: Flag>(
                 with_short = least_of(with_short, with_this)
                 short_taken = most_of(short_taken, std.simd.u16x16.select(with_short == with_this, full, zero) & all16(length.to_u16()))
             }
+        }
+        let (tiny_near, with_tiny) = (zero, full)
+        if has_tiny {
+            tiny_near = std.simd.u16x16.load_slice(r.tiny_nears, place)
+            let is_none = std.simd.u16x16.select(tiny_near == zero, full, zero)
+            with_tiny = cost_after_that + of_three + far_price(tiny_near, exact_fars, farther) | is_none
+        }
+        let (taken, with_copy) = costs_with(r, row, zero_place, !has_short, length, far, lengths, longs, less_lengths, less_longs)
+        let taken_near = near
+        if has_short {
             let least = least_of(with_short, with_copy)
             let is_long = std.simd.u16x16.select(least == with_copy, full, zero)
             taken = taken & is_long | short_taken & ~is_long
@@ -1136,9 +1144,6 @@ priv fn plan_from<IsFirst: Flag, IsRough: Flag, HasShort: Flag, HasTiny: Flag>(
             with_copy = least
         }
         if has_tiny {
-            let tiny_near = std.simd.u16x16.load_slice(r.tiny_nears, place)
-            let is_none = std.simd.u16x16.select(tiny_near == zero, full, zero)
-            let with_tiny = cost_after_that + of_three + far_price(tiny_near, exact_fars, farther) | is_none
             with_copy = least_of(with_copy, with_tiny)
             let is_tiny = std.simd.u16x16.select(with_copy == with_tiny, full, zero)
             taken = taken & ~is_tiny | all16(3) & is_tiny
@@ -1164,20 +1169,28 @@ priv fn plan_from<IsFirst: Flag, IsRough: Flag, HasShort: Flag, HasTiny: Flag>(
     r.costs_after_that = std.simd.u16x16.to_array(cost_after_that)
 }
 
-/// What is left takes with the copies of a row, of those lengths and so near, whole or with one byte less, and the length of the best one.
+/// Leaves where the copies of a row end, for [[costs_with]], and returns how long they are, if they are of `whole_length` and that is not too much.
 @inline(always)
 @overflow(wrap)
-priv fn costs_with(
-    mut r: Rows, row: u64, z: u64, is_rough: bool, whole_length: simd<u16, 16>, far: simd<u16, 16>,
-    lengths: simd<u8, 32>, longs: simd<u8, 32>, less_lengths: simd<u8, 32>, less_longs: simd<u8, 32>,
-) -> (simd<u16, 16>, simd<u16, 16>) {
-    let half = std.simd.u32x8.splat(16)
-    let high = std.simd.u32x8.splat(0xffff_0000)
+priv fn leave_ends(mut r: Rows, whole_length: simd<u16, 16>) -> simd<u16, 16> {
     let length = least_of(most_of(whole_length, all16(2)), all16(LONGEST.to_u16()))
     // Each half apart, for what [[COST_ROW]] says.
     let ends = std.simd.u32x8.to_array(pairs(length << all16(4)))
     std.simd.u32x4.store(std.simd.u32x4.from_array([ends[0], ends[1], ends[2], ends[3]]), mut r.ends, 0)
     std.simd.u32x4.store(std.simd.u32x4.from_array([ends[4], ends[5], ends[6], ends[7]]), mut r.ends, 32)
+    length
+}
+
+/// What is left takes with the copies of a row, of those lengths and so near, whole or with one byte less, and the length of the best one. Their
+/// ends are those that [[leave_ends]] has left: they are read by pieces, so the more there is to do in between, the less it waits for them.
+@inline(always)
+@overflow(wrap)
+priv fn costs_with(
+    r: Rows, row: u64, z: u64, is_rough: bool, length: simd<u16, 16>, far: simd<u16, 16>,
+    lengths: simd<u8, 32>, longs: simd<u8, 32>, less_lengths: simd<u8, 32>, less_longs: simd<u8, 32>,
+) -> (simd<u16, 16>, simd<u16, 16>) {
+    let half = std.simd.u32x8.splat(16)
+    let high = std.simd.u32x8.splat(0xffff_0000)
     let ahead = r.costs[(r.shift + row) * COST_ROW..(r.shift + row) * COST_ROW + AHEAD]
     // By pairs: with one byte less, and whole.
     let evens = std.simd.u32x8.from_array([
