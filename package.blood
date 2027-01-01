@@ -2,7 +2,7 @@
 /// capabilities. It is not bzip2.
 Package {
     name: "bzip"
-    version: "0.1.1"
+    version: "0.2.0"
     // There is no `caps` because whoever installs this decides: nothing, or `.Scheduler` to use several threads. With `caps: []` nobody
     // could use them, and with `.Scheduler` here everybody would have to give it. tools/install-check tries both.
     // Only the tests start threads by themselves: the library takes those that it is given.
