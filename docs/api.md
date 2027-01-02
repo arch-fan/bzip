@@ -59,15 +59,15 @@ for page in pages {
 ```
 
 The other way round, a program that compresses one small input and ends spends most of the time waiting for the system to give it memory. With
-`saves_memory`, an input of up to 40 KB at levels 2 to 4 needs half of it. At level 4 most of them come out within 1 % of the same size, and a
-few up to 8 % larger. At levels 2 and 3 they are smaller as a rule:
+`saves_memory`, an input of up to 40 KB at levels 2 to 4 needs much less. What comes out is not the same, but nearly always within 1 % of its
+size. At level 4, a few inputs of 20 KB or more come out up to 5 % larger:
 
 ```blood
 let size = bzip.compress_into(page, mut out, bzip.EncodeOptions { level: 4, saves_memory: true })
 ```
 
-In a program that goes on it is also faster for what is compressed only now and then, up to some 12 KB. With a `Compressor` that is kept it is
-slower. In an `Encoder`, and with several threads, it changes nothing.
+In a program that goes on it is faster too: what is compressed only now and then takes little longer than with a `Compressor` that is kept. In an
+`Encoder`, and with several threads, it changes nothing.
 
 `compress_to_slice` and `decompress_to_slice` write to memory that is there already. In as many bytes as `compress_bound`
 says, everything fits; with fewer, it returns `None` if it doesn't.

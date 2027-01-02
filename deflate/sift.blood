@@ -1,0 +1,207 @@
+/// Where the bytes of each place of a short input were last.
+///
+/// As [[find_nears]], but in the place where the input is, and with what is known from before: where nothing came again for long it looks at a few
+/// places only, and where a long copy goes on, at none.
+namespace bzip.deflate
+
+/// How much of the input goes through each step at a time. It is half of a part of [[Fast]], for what is known of it to take half of the memory.
+const LITTLE_PART: u64 = 4096
+/// The search goes by stretches of as many places.
+const STRETCH: u64 = 256
+/// How many of them there have to be without a copy for the next ones to be looked at less.
+priv const LONG_QUIET: u64 = 4
+
+/// An entry of the table is 15 bits of the hash, a bit that is always 1, and the place in the 16 below: one subtraction says both whether the
+/// bytes are the same and how far they are.
+priv const TAG: u32 = 17
+priv const ALWAYS: u32 = 1 << 16
+/// What there is where nobody has left any. Its place is after the last one, and after it comes a hash whose last bit is 0: nothing is found there.
+priv const NOBODY: u32 = ALWAYS + MOST_SHORT.to_u32()
+priv const EMPTY: [u32; 512] = [NOBODY; 512]
+
+/// The table, and what is known of the last stretches.
+struct Sieve {
+    table: Vec<u32>
+    /// How many there were without a copy.
+    quiet: u64
+    /// How far the last copy of the last one is, or 0 if it has none at its end, and how many have gone on with that one, all of them.
+    far: u64
+    steady: u64
+}
+
+/// For an input of `size` bytes, 8 at least.
+fn Sieve.new(size: u64) -> Sieve {
+    let table: Vec<u32> = []
+    grow(mut table, 1 << std.num.clamp(place_bits(size), 8, FEW_BITS), EMPTY)
+    Sieve { table, quiet: 0, far: 0, steady: 0 }
+}
+
+/// Leaves in `desk` what there is for each one of the `size` places from `at` on, as `How` needs it. Returns whether there could be any copy.
+@inline(never)
+@overflow(wrap)
+fn Sieve.sift<How: Deciding>(mut s: Sieve, data: [u8], at: u64, size: u64, mut desk: Desk) -> bool {
+    let table = s.table.view_of_mut()
+    if table.len() < 2 { return false }
+    let slots = [0u8; 1024]
+    let entries = [0u8; 1024]
+    // How far the copies of the 16 places before are.
+    let before = all16(0xffff)
+    let any: u32 = 0
+    let from: u64 = 0
+    while from < size && from < LITTLE_PART {
+        let start = at + from
+        let here = from & (LITTLE_PART - STRETCH)
+        from += STRETCH
+        // Most times the first bytes already say that it doesn't go on.
+        if s.far > 0 && start >= s.far && start + STRETCH + 32 <= data.len()
+            && std.bytes.load_u64_le(data, start) == std.bytes.load_u64_le(data, start - s.far)
+            && is_same(data[start - s.far..start - s.far + STRETCH + 32], data[start..start + STRETCH + 32]) {
+            desk.fill(here, true, s.far)
+            // What comes after can also be found from here. It is in the table from where this was before, so a few are enough.
+            for i in 0..STRETCH / 64 { leave(data, start + i * 64, mut table) }
+            before = all16((s.far - 1).to_u16())
+            s.steady += 1
+            any = 1
+            continue
+        }
+        s.steady = 0
+        if s.quiet >= LONG_QUIET && start + STRETCH + 32 <= data.len() && is_quiet(data[start..start + STRETCH + 32], start, table) {
+            desk.fill(here, false, 1)
+            for i in 0..STRETCH / 16 { leave(data, start + i * 16, mut table) }
+            before = all16(0xffff)
+            s.far = 0
+            continue
+        }
+        if start + STRETCH + 16 <= data.len() {
+            hash_stretch(data[start..start + STRETCH + 16], start, mut slots, mut entries)
+        } else {
+            // After the end there are zeros: what is found with them is looked at again.
+            let rest = [0u8; 272]
+            let _ = std.slice.copy_from(mut rest[0..data.len() - start], data[start..])
+            hash_stretch(rest, start, mut slots, mut entries)
+        }
+        let many = std.num.min((size + STRETCH - from + 15) & ~15, STRETCH)
+        let (some, last): (u32, u32) = (0, 0)
+        let i: u64 = 0
+        // What takes long here is to write in the table, once for each place. So all that can be done in this loop is better here than in another.
+        while i < many {
+            let first = std.simd.u32x8.load(entries, i * 4) - swap_all(mut table, slots, entries, i)
+            let second = std.simd.u32x8.load(entries, i * 4 + 32) - swap_all(mut table, slots, entries, i + 8)
+            let place = here + (i & (STRETCH - 1))
+            // Those that are not in the window have the highest bit.
+            let backs = packed_far(first, second) - all16(1)
+            last = (backs < all16(0x8000)).bitmask()
+            if How.has_turns() {
+                let turns = last & ~(backs == after(before, backs)).bitmask()
+                before = backs
+                std.bytes.store_u16_le_slice(mut desk.turns, place >> 3, turns.to_u16())
+                // Without a copy, as if it was the nearest one: any byte has another before.
+                backs = backs & ((backs >> all16(15)) - all16(1))
+            } else {
+                backs = backs & all16(0x7fff)
+            }
+            std.simd.u16x16.store(backs, mut desk.backs, place * 2)
+            std.bytes.store_u16_le_slice(mut desk.marks, place >> 3, last.to_u16())
+            some |= last
+            i += 16
+        }
+        any |= some
+        s.quiet = if some == 0 { s.quiet + 1 } else { 0 }
+        s.far = if last == 0 || many < STRETCH { 0 } else { desk.back_at(here + STRETCH + 15 - last.leading_zeros().to_u64()) + 1 }
+    }
+    any != 0
+}
+
+/// The same for all the places of a stretch: whether there is a copy, and how far.
+@overflow(wrap)
+priv fn Desk.fill(mut d: Desk, here: u64, has_copy: bool, far: u64) {
+    for i in 0..STRETCH / 32 {
+        std.bytes.store_u32_le_slice(mut d.marks, here / 8 + i * 4, if has_copy { 0xffff_ffff } else { 0 })
+        std.bytes.store_u32_le_slice(mut d.turns, here / 8 + i * 4, 0)
+    }
+    for i in 0..STRETCH / 16 { std.simd.u16x16.store(all16((far - 1).to_u16()), mut d.backs, here * 2 + i * 32) }
+}
+
+/// The hash of the five bytes from each one of the next eight places on, of the 16 bytes from the first one on.
+@inline(always)
+@overflow(wrap)
+priv fn mix_eight(half: simd<u8, 16>) -> simd<u32, 8> {
+    let bytes = twice(half)
+    let times = std.simd.i16x16.from_array([M1, M2, M1, M2, M1, M2, M1, M2, M1, M2, M1, M2, M1, M2, M1, M2])
+    products(std.simd.u8x32.swizzle(bytes, std.simd.u8x32.from_array(WINDOWS)), times)
+        + products(std.simd.u8x32.swizzle(bytes, std.simd.u8x32.from_array(FIFTHS)), std.simd.i16x16.splat(M3))
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn eight_from(place: u64) -> simd<u32, 8> {
+    std.simd.u32x8.splat(place.to_u32() + ALWAYS) + std.simd.u32x8.from_array([0, 1, 2, 3, 4, 5, 6, 7])
+}
+
+/// The slot of each place of a stretch, and what to leave there. `data` has 16 bytes more.
+@inline(always)
+@overflow(wrap)
+priv fn hash_stretch(data: [u8], start: u64, mut slots: [u8; 1024], mut entries: [u8; 1024]) {
+    if data.len() != STRETCH + 16 { return }
+    let places = eight_from(start)
+    let i: u64 = 0
+    while i < STRETCH {
+        let mixed = mix_eight(std.simd.u8x16.load(data, i))
+        std.simd.u32x8.store(mixed >> std.simd.u32x8.splat(SHIFT), mut slots, i * 4)
+        std.simd.u32x8.store((mixed << std.simd.u32x8.splat(TAG)) + places, mut entries, i * 4)
+        places = places + std.simd.u32x8.splat(8)
+        i += 8
+    }
+}
+
+/// Leaves that place in the table.
+@inline(always)
+@overflow(wrap)
+priv fn leave(data: [u8], place: u64, mut table: [u32]) {
+    let mixed = mix_one(std.bytes.load_u64_le(data, place))
+    table[(mixed >> SHIFT).to_u64() & (table.len() - 1)] = (mixed << TAG) + place.to_u32() + ALWAYS
+}
+
+/// Whether there is no copy in 16 places in a row of each 128. If one in each 16 is in the table, whatever the distance from which something
+/// comes again, one of the first ones meets one of these.
+@inline(never)
+@overflow(wrap)
+priv fn is_quiet(data: [u8], start: u64, table: [u32]) -> bool {
+    if data.len() != STRETCH + 32 || table.len() < 2 { return false }
+    for i in [0u64, 8, 128, 136] {
+        let mixed = mix_eight(std.simd.u8x16.load(data, i))
+        let slots = std.simd.u32x8.to_array(mixed >> std.simd.u32x8.splat(SHIFT))
+        let old = [0u32; 8]
+        for k in 0..8u64 { old[k] = table[slots[k].to_u64() & (table.len() - 1)] }
+        let far = (mixed << std.simd.u32x8.splat(TAG)) + eight_from(start + i) - std.simd.u32x8.from_array(old)
+        if (far < std.simd.u32x8.splat(WINDOW.to_u32())).any() { return false }
+    }
+    true
+}
+
+/// Whether both have the same bytes: a stretch, and 32 more.
+@inline(never)
+@overflow(wrap)
+priv fn is_same(one: [u8], other: [u8]) -> bool {
+    if one.len() != STRETCH + 32 || other.len() != STRETCH + 32 { return false }
+    let i: u64 = 0
+    while i < STRETCH + 32 {
+        if (std.simd.u8x32.load(one, i) != std.simd.u8x32.load(other, i)).any() { return false }
+        i += 32
+    }
+    true
+}
+
+/// The 16 distances in two bytes each, or 0xffff for those that don't fit.
+@inline(always)
+priv fn packed_far(first: simd<u32, 8>, second: simd<u32, 8>) -> simd<u16, 16> {
+    let most = std.simd.u32x8.splat(0xffff)
+    packed(std.simd.u32x8.min(first, most), std.simd.u32x8.min(second, most))
+}
+
+/// The last one of `before`, and then those of `x` but for its last one.
+@inline(always)
+priv fn after(before: simd<u16, 16>, x: simd<u16, 16>) -> simd<u16, 16> {
+    let (a, b) = (std.simd.u16x16.to_array(before), std.simd.u16x16.to_array(x))
+    std.simd.u16x16.from_array([a[15], b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14]])
+}

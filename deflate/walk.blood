@@ -248,7 +248,7 @@ fn spell_bytes(around: [u8], at: u64, n: u64, mut tokens: [u32], made: u64) -> u
 
 /// Whether both are copies from the same distance.
 @inline(always)
-priv fn is_same_way(token: u32, other: u32) -> bool { token & PAIR == 0 && token & 511 >= 256 && (token ^ other) >> 9 == 0 }
+fn is_same_way(token: u32, other: u32) -> bool { token & PAIR == 0 && token & 511 >= 256 && (token ^ other) >> 9 == 0 }
 
 /// Puts together the tokens of the pieces, from the place `done` on, up to `left` or a bit more. Returns the place that they get to,
 /// and where in `tokens` they end.

@@ -1223,7 +1223,7 @@ priv fn costs_with(
 }
 
 /// By the four bits above of a number with only one bit times 0x135e, which bit it is. That of 0 is as the last one.
-priv const LOGS: [u8; 16] = [15, 0, 1, 4, 2, 8, 5, 10, 14, 3, 7, 9, 13, 6, 12, 11]
+const LOGS: [u8; 16] = [15, 0, 1, 4, 2, 8, 5, 10, 14, 3, 7, 9, 13, 6, 12, 11]
 /// By which of the four bytes before a place are those of the copy, how many are, from the place back. If they are all, a lot, for
 /// the ones before to say it. And the same for those: after the first four, and [[UNKNOWN]] more if they are all.
 priv const NEAREST_FOUR: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 3, 255]
@@ -1260,7 +1260,7 @@ fn most_of(a: simd<u16, 16>, b: simd<u16, 16>) -> simd<u16, 16> { std.simd.u16x1
 
 /// What the table has for the byte below of each one.
 @inline(always)
-priv fn look_up(table: simd<u8, 32>, at: simd<u16, 16>) -> simd<u16, 16> {
+fn look_up(table: simd<u8, 32>, at: simd<u16, 16>) -> simd<u16, 16> {
     std.simd.u16x16.from_u8_bits(std.simd.u8x32.swizzle(table, std.simd.u16x16.to_u8_bits(at)))
 }
 

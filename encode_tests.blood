@@ -56,7 +56,10 @@ test "goes around: bytes without order" {
 /// These sizes are those that the search changes at, and around where it stops looking for copies.
 test "goes around with little memory, whatever the size" {
     let (c, d) = (Compressor.new(), Decompressor.new())
-    for size in [0u64, 1, 3, 4, 5, 31, 32, 33, 34, 63, 64, 65, 66, 95, 96, 97, 127, 1023, 1025, 4097, 20_000, 39_999, 40_000, 40_001] {
+    for size in [
+        0u64, 1, 3, 4, 5, 7, 8, 9, 31, 32, 33, 34, 39, 40, 41, 63, 64, 65, 66, 95, 96, 97, 127, 255, 256, 257, 1023, 1025, 4095, 4096, 4097,
+        4135, 4136, 4137, 8191, 8192, 8193, 20_000, 39_999, 40_000, 40_001,
+    ] {
         let same = words(size + 7, size)
         same.truncate(size / 2)
         let twice = same.view_of().to_vec()
@@ -96,6 +99,39 @@ test "with little memory, what comes again in the middle of noise is found" {
         goes_around_saving(mut c, mut d, bytes)?
         let usual = compress_with_options(bytes, EncodeOptions { level: 4 }).len()
         assert compress_with_options(bytes, EncodeOptions { level: 4, saves_memory: true }).len() < usual + usual / 50
+    }
+}
+
+/// What is before the first copy is not written until there is one, and it can be just where a part of the input starts.
+test "with little memory, the first copy can be anywhere" {
+    let (c, d) = (Compressor.new(), Decompressor.new())
+    for before in [64u64, 255, 256, 257, 4056, 4095, 4096, 4097, 8192, 12_288] {
+        for size in [5u64, 40, 300, 5000] {
+            let bytes = disorder(before, before)
+            for i in 0..size { bytes.push(bytes[i]) }
+            goes_around_saving(mut c, mut d, bytes)?
+            bytes.push_bytes(disorder(size, 100))
+            goes_around_saving(mut c, mut d, bytes)?
+        }
+    }
+}
+
+/// A copy that goes on for long is not looked for again, until it ends: at any place, and with others inside.
+test "with little memory, a long copy ends where it has to" {
+    let (c, d) = (Compressor.new(), Decompressor.new())
+    for period in [1u64, 3, 31, 700, 5000] {
+        let once = words(period, period)
+        once.truncate(period)
+        for end in [5000u64, 8191, 8192, 8193, 8448, 12_290, 20_001] {
+            let bytes: Vec<u8> = []
+            for i in 0..end { bytes.push(once[i % once.len()]) }
+            bytes.push_bytes(disorder(end, 700))
+            for i in 0..9000u64 { bytes.push(once[(i + 1) % once.len()]) }
+            goes_around_saving(mut c, mut d, bytes)?
+            let usual = compress_with_options(bytes, EncodeOptions { level: 4 }).len()
+            // What has no order takes more here, since all is in the same block.
+            assert compress_with_options(bytes, EncodeOptions { level: 4, saves_memory: true }).len() < usual + usual / 8
+        }
     }
 }
 

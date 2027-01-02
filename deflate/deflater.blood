@@ -148,7 +148,7 @@ priv fn Deflater.blocks_of(
         }
     }
     if is_last && is_short(options, data.len()) {
-        compress_short(data, mut out)
+        compress_short(data, options.level, mut out)
         sum.add(data, data.len())
         if is_apart { move_out(mut out, mut room, mut size) }
         return

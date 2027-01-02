@@ -1,0 +1,444 @@
+/// From a copy to the next one in a short input, once [[Sieve.sift]] says for every place where the same bytes were last.
+///
+/// Four walks at once, as in [[Walks]], and each one goes over some pieces of the part. All that they need is together, in little memory, and
+/// with the size of each thing known: so nothing that is read there has to be looked at before.
+namespace bzip.deflate
+
+/// What is known of a part of the input, and the tokens that come from it.
+struct Desk {
+    /// A bit for each place: whether there is a copy, and whether it is not as far as that of the place before.
+    marks: [u8; 528]
+    turns: [u8; 528]
+    /// How far it is, minus 1, in two bytes. Without a copy it is whatever, but less than the window.
+    backs: [u8; 8320]
+    /// The tokens of each piece, from [[Desk.room_of]] on.
+    walked: [u32; 2208]
+    /// Where the pieces start, and after them where the last one ends. How many tokens each one has, and where the last of them ends.
+    starts: [u64; 16]
+    counts: [u64; 16]
+    ends: [u64; 16]
+    pieces: u64
+    /// The first piece that no walk has gone over.
+    next: u64
+}
+
+/// How many pieces a part has.
+priv const LITTLE_PIECES: u64 = 8
+/// The tokens of a piece are one for each two bytes at most, and some more: those of its ends, and what is written after them in vain.
+priv const ODD_ROOM: u64 = 16
+/// The last place of `walked` where a walk can be: there is room after it for what it writes each time.
+priv const MOST_WALKED: u64 = 2192
+
+fn Desk.new() -> Desk {
+    Desk {
+        marks: [0; 528], turns: [0; 528], backs: [0; 8320], walked: [0; 2208], starts: [0; 16], counts: [0; 16], ends: [0; 16], pieces: 0, next: 0,
+    }
+}
+
+/// How far the copy of that place is, minus 1.
+@inline(always)
+@overflow(wrap)
+fn Desk.back_at(d: Desk, place: u64) -> u64 { std.bytes.load_u32_le(d.backs, place * 2).to_u16().to_u64() }
+
+@inline(always)
+@overflow(wrap)
+priv fn Desk.room_of(d: Desk, piece: u64) -> u64 { d.starts[piece & 15] / 2 + piece * ODD_ROOM }
+
+/// Cuts in pieces the places from `from` to `end`, and makes the tokens of each one. Returns how many there are.
+@overflow(wrap)
+fn Desk.walk<How: Deciding>(mut d: Desk, data: [u8], base: u64, from: u64, end: u64) -> u64 {
+    let (at, i): (u64, u64) = (from, 0)
+    while at < end && i < LITTLE_PIECES {
+        let left = end - at
+        // The first four have two thirds of it, and the others the rest: with less to do, the walks end at about the same time.
+        let size = if i < 4 { std.num.max(left / (6 - i), 32) } else { (left + 7 - i) / (8 - i) }
+        d.starts[i & 15] = at
+        at += std.num.min((size + 7) & ~7, left)
+        i += 1
+    }
+    d.starts[i & 15] = end
+    d.pieces = i
+    d.next = 0
+    // At the end there is always a copy, for the walks to stop.
+    let marks = std.bytes.load_u64_le(d.marks, end >> 3) | ~0u64 << (end & 7)
+    std.bytes.store_u64_le_slice(mut d.marks, end >> 3, marks)
+    d.go<How>(data, base)
+    let all: u64 = 0
+    for piece in 0..i { all += d.counts[piece & 15] }
+    all
+}
+
+/// Makes the tokens of each piece, from its start on. There are `base` bytes of the input before the part.
+@inline(never)
+@overflow(wrap)
+priv fn Desk.go<How: Deciding>(mut d: Desk, data: [u8], base: u64) {
+    // Said once here, it is not looked at in each step.
+    if data.len() < 32 { return }
+    let none = Walk { at: 1, end: 0, made: 0, piece: LITTLE_PIECES }
+    let (a, b, c, e) = (none, none, none, none)
+    loop {
+        if a.at >= a.end || b.at >= b.end || c.at >= c.end || e.at >= e.end {
+            // One by one: all at once they would go through the memory, and wait there.
+            if a.at >= a.end { a = d.move_on(a) }
+            if b.at >= b.end { b = d.move_on(b) }
+            if c.at >= c.end { c = d.move_on(c) }
+            if e.at >= e.end { e = d.move_on(e) }
+            // Where there are no pieces left, a walk does the same as one that goes on, again.
+            let other = if a.at < a.end { a } else if b.at < b.end { b } else if c.at < c.end { c } else { e }
+            if other.at >= other.end { return }
+            if a.at >= a.end { a = other }
+            if b.at >= b.end { b = other }
+            if c.at >= c.end { c = other }
+            if e.at >= e.end { e = other }
+        }
+        How.step_all(data, base, mut d, mut a, mut b, mut c, mut e)
+    }
+}
+
+/// Ends the piece of that walk, and gives it the next one. If there is none, the walk stays as it is.
+@inline(never)
+@overflow(wrap)
+priv fn Desk.move_on(mut d: Desk, w: Walk) -> Walk {
+    if w.piece < LITTLE_PIECES {
+        d.counts[w.piece & 15] = w.made - d.room_of(w.piece)
+        d.ends[w.piece & 15] = w.at
+    }
+    let next = d.next
+    if next >= d.pieces { return w }
+    d.next = next + 1
+    Walk { at: d.starts[next & 15], end: d.starts[next + 1 & 15], made: d.room_of(next), piece: next }
+}
+
+/// Which copy each walk takes.
+trait Deciding {
+    /// Whether it looks at where the distance changes.
+    fn has_turns() -> bool
+    /// Each one goes to the end of its next copy, or to that of its piece.
+    fn step_all(data: [u8], base: u64, mut desk: Desk, mut a: Walk, mut b: Walk, mut c: Walk, mut d: Walk)
+}
+
+/// The first one that there is.
+@derive(Copy)
+struct OfOne {}
+
+impl Deciding for OfOne {
+    fn has_turns() -> bool { false }
+
+    @inline(always)
+    @overflow(wrap)
+    fn step_all(data: [u8], base: u64, mut desk: Desk, mut a: Walk, mut b: Walk, mut c: Walk, mut d: Walk) {
+        // One after another, for what each one knows to stay in the registers.
+        let (first, back) = a.first_in(desk)
+        a.go_to(data, base, first, first, back, mut desk)
+        let (first, back) = b.first_in(desk)
+        b.go_to(data, base, first, first, back, mut desk)
+        let (first, back) = c.first_in(desk)
+        c.go_to(data, base, first, first, back, mut desk)
+        let (first, back) = d.first_in(desk)
+        d.go_to(data, base, first, first, back, mut desk)
+    }
+}
+
+/// The best of four: the first one, and the first three in the seven places after it that are not as far as that of the place before. All the
+/// places of a copy say that it is as far, so these say as much as looking at the eight of them, and it is half of the work.
+@derive(Copy)
+struct OfTurns {}
+
+impl Deciding for OfTurns {
+    fn has_turns() -> bool { true }
+
+    @inline(always)
+    @overflow(wrap)
+    fn step_all(data: [u8], base: u64, mut desk: Desk, mut a: Walk, mut b: Walk, mut c: Walk, mut d: Walk) {
+        let (one, two, three, four) = (a.look(data, base, desk), b.look(data, base, desk), c.look(data, base, desk), d.look(data, base, desk))
+        let backs = lanes_of(one.backs, two.backs, three.backs, four.backs)
+        let (starts, picks) = best_of(
+            lanes_of(one.same, two.same, three.same, four.same), lanes_of(one.up_to, two.up_to, three.up_to, four.up_to), backs,
+        )
+        a.follow(data, base, one, starts[0], picks[0], mut desk)
+        b.follow(data, base, two, starts[1], picks[1], mut desk)
+        c.follow(data, base, three, starts[2], picks[2], mut desk)
+        d.follow(data, base, four, starts[3], picks[3], mut desk)
+    }
+}
+
+@inline(always)
+priv fn lanes_of(a: u64, b: u64, c: u64, d: u64) -> simd<u16, 16> { quarters(std.simd.u64x4.from_array([a, b, c, d])) }
+
+/// How many places without a copy a walk goes over at once.
+priv const FAR_ON: u64 = 56
+
+/// How many places there are up to the next copy, or [[FAR_ON]] if it is not before.
+@inline(always)
+@overflow(wrap)
+priv fn up_to_next(desk: Desk, at: u64) -> u64 { (std.bytes.load_u64_le(desk.marks, at >> 3) >> (at & 7) | 1 << FAR_ON).trailing_zeros() }
+
+/// The place of the next copy, and how far it is, minus 1.
+@inline(always)
+@overflow(wrap)
+priv fn Walk.first_in(w: Walk, desk: Desk) -> (u64, u64) {
+    let at = w.at & (LITTLE_PART - 1)
+    let first = at + up_to_next(desk, at)
+    (first, desk.back_at(first))
+}
+
+/// What a walk sees from where it is: the place of the next copy, and of the four that it looks at, in 16 bits each one, how far they are, minus
+/// 1, which bytes from the one before that place on are those of the copy, and the bits up to the place of each one.
+@derive(Copy)
+priv struct View {
+    first: u64
+    backs: u64
+    same: u64
+    up_to: u64
+}
+
+/// For each pattern of the seven places after one, that one and the first three of those that are in the pattern: where the distance of each one
+/// is, in two bytes, and after all of them the bits up to each one, whose first bit is that of the place before the first one. If there are not so
+/// many, the first one again.
+priv const TURNS: [u8; 2048] = patterns()
+
+priv fn patterns() -> [u8; 2048] {
+    let all = [0u8; 2048]
+    for pattern in 0..128u64 {
+        let k: u64 = 0
+        for i in 0..8u64 {
+            if k == 4 || i > 0 && pattern >> (i - 1) & 1 == 0 { continue }
+            all[pattern * 16 + k * 2] = (i * 2).to_u8()
+            all[pattern * 16 + k * 2 + 1] = (i * 2 + 1).to_u8()
+            all[pattern * 16 + 8 + k * 2] = ((2u64 << i) - 1).to_u8()
+            k += 1
+        }
+        while k < 4 {
+            all[pattern * 16 + k * 2 + 1] = 1
+            all[pattern * 16 + 8 + k * 2] = 1
+            k += 1
+        }
+    }
+    all
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn Walk.look(w: Walk, data: [u8], base: u64, desk: Desk) -> View {
+    let at = w.at & (LITTLE_PART - 1)
+    let n = up_to_next(desk, at)
+    let first = at + n
+    let pattern = std.bytes.load_u64_le(desk.turns, at >> 3) >> (at & 7) >> n >> 1 & 127
+    let turns = std.simd.u8x16.load(TURNS, pattern * 16)
+    let backs = std.simd.u16x16.from_u8_bits(twice(std.simd.u8x16.swizzle(std.simd.u8x16.load(desk.backs, first * 2), turns)))
+    // Where the byte before the first place comes from, for each one. Those that would be before the input are after its end here.
+    let from = std.simd.u16x16.splat((base + first - 2).to_u16()) - backs
+    View {
+        first, backs: whole(backs).lane(0), same: same_as_four(data, base + first - 1, whole(from).lane(0)),
+        up_to: std.simd.u64x2.from_u8_bits(turns).lane(1),
+    }
+}
+
+/// Which ones of the 16 bytes from `own` on are as those from each one of the four places in `from`. None, if any of them is not in the input.
+@inline(always)
+@overflow(wrap)
+priv fn same_as_four(data: [u8], own: u64, from: u64) -> u64 {
+    let (a, b, c, d) = (from & 0xffff, from >> 16 & 0xffff, from >> 32 & 0xffff, from >> 48)
+    // To look at each place that it is not after the last one is half of what it takes to look at where what is read from it ends.
+    if data.len() < 16 { return 0 }
+    let last = data.len() - 16
+    if a > last || b > last || c > last || d > last || own > last { return 0 }
+    let mine = twice(std.simd.u8x16.load(data, own))
+    let one = both_of(std.simd.u8x16.load(data, a), std.simd.u8x16.load(data, b))
+    let other = both_of(std.simd.u8x16.load(data, c), std.simd.u8x16.load(data, d))
+    (mine == one).bitmask().to_u64() | (mine == other).bitmask().to_u64() << 32
+}
+
+/// What a copy takes if a byte takes 64: less if it is under 2048, and less if it is under 256. And what is left after it takes as much as another
+/// copy at most.
+priv const FOR_FAR: u16 = 128
+priv const LESS_IF_NEAR: u16 = 32
+priv const LESS_IF_NEARER: u16 = 40
+priv const FOR_THE_LAST: u16 = 168
+
+/// Of the four copies of each walk, the one that takes the least up to where the farthest of them ends, as [[OfEight]] does it. Returns where each
+/// one starts, counted from the first place, and which one it is, in the two lowest bits for each walk.
+@inline(always)
+@overflow(wrap)
+priv fn best_of(same: simd<u16, 16>, up_to: simd<u16, 16>, backs: simd<u16, 16>) -> ([u64; 4], [u64; 4]) {
+    // The first bit after that of its place that is 0 is where a copy ends. The byte above of each one has the first number of the table, 15: it is
+    // in all of them, so it is only seen below, where it is taken.
+    let on = same | up_to
+    let end = look_up(twice(std.simd.u8x16.from_array(LOGS)), (~on & (on + all16(1))) * all16(0x135e) >> all16(12))
+    // And the last one before it is where it starts.
+    let off = ~same & up_to
+    let low = look_up(twice(std.simd.u8x16.from_array(HIGHEST)), off & all16(15))
+    let start = most_of(low, look_up(twice(std.simd.u8x16.from_array(HIGHEST_ABOVE)), off >> all16(4) & all16(15)))
+    let farthest = most_of(end, swapped(end, BY_TWOS))
+    farthest = most_of(farthest, swapped(farthest, BY_ONES))
+    let rest = least_of(farthest - end << all16(6), all16(FOR_THE_LAST))
+    let (is_near, is_nearer) = ((backs - all16(2048)) >> all16(15), (backs - all16(256)) >> all16(15))
+    let cost = (start << all16(6)) + all16(FOR_FAR) - is_near * all16(LESS_IF_NEAR) - is_nearer * all16(LESS_IF_NEARER) + rest
+    // Those of less than four bytes are not copies: the bit 12, which is over all that they can take.
+    let is_none = start + all16(15 << 8 | 3 | 1 << 12) - end & all16(1 << 12)
+    let best = cost | is_none | std.simd.u16x16.from_array(WHICH_FEW)
+    best = least_of(best, swapped(best, BY_TWOS))
+    best = least_of(best, swapped(best, BY_ONES))
+    (std.simd.u64x4.to_array(whole(start)), std.simd.u64x4.to_array(whole(best)))
+}
+
+/// Goes to the end of the copy that `pick` says.
+@inline(always)
+@overflow(wrap)
+priv fn Walk.follow(mut w: Walk, data: [u8], base: u64, seen: View, starts: u64, pick: u64, mut desk: Desk) {
+    let shift = (pick & 3) * 16
+    w.go_to(data, base, seen.first, seen.first + (starts >> shift & 7), seen.backs >> shift & 0xffff, mut desk)
+}
+
+/// Goes to the end of the copy of the place `place`, which is `back + 1` before, or some literals on if there is none near. `first` is the first
+/// place where there could be one.
+@inline(always)
+@overflow(wrap)
+priv fn Walk.go_to(mut w: Walk, data: [u8], base: u64, first: u64, place: u64, back: u64, mut desk: Desk) {
+    if data.len() < 32 { return }
+    let last = data.len() - 32
+    let own = base + place
+    let source = own - 1 - back
+    let n = place - w.at
+    // The same in each case, and not in one for all of them: so each one is a jump, and nothing is added up.
+    if own > last || source > last {
+        let (at, made) = w.go_slowly(data, base, first, place, back, 0, mut desk)
+        w.at = at
+        w.made = made
+        return
+    }
+    // As many as nearly all of them have, whatever is known: what would be guessed wrong waits for all of this.
+    let same = std.simd.u8x32.load(data, own) == std.simd.u8x32.load(data, source)
+    let length = (~same.bitmask()).trailing_zeros().to_u64()
+    if length - 4 > 27 {
+        let (at, made) = w.go_slowly(data, base, first, place, back, length, mut desk)
+        w.at = at
+        w.made = made
+        return
+    }
+    if place >= w.end {
+        let (at, made) = w.go_slowly(data, base, first, place, back, length, mut desk)
+        w.at = at
+        w.made = made
+        return
+    }
+    if n > 16 {
+        let (at, made) = w.go_slowly(data, base, first, place, back, length, mut desk)
+        w.at = at
+        w.made = made
+        return
+    }
+    let from = base + w.at
+    // Neither of them ever is, but said here it is not looked at again for each thing that is read and written.
+    if from > last { return }
+    if w.made > MOST_WALKED { return }
+    let pairs = std.simd.u8x32.swizzle(twice(std.simd.u8x16.load(data, from)), std.simd.u8x32.from_array(PAIRS))
+    std.simd.u32x8.store_slice(std.simd.u32x8.from_u8_bits(pairs) | std.simd.u32x8.splat(PAIR), mut desk.walked, w.made)
+    let (end, odd) = (w.made + n / 2, n & 1)
+    // The last one if they are odd. If not, the copy goes there. It is read from the input: what was just written takes long to be there.
+    desk.walked[end] = data[from + (n & 30)].to_u32()
+    desk.walked[end + odd] = copy_token(length.to_u32(), back.to_u32())
+    w.made = end + odd + 1
+    w.at = place + length
+}
+
+/// What is not so usual: many literals before the copy, one that is longer, or none at all. `known` is how many bytes it has, of the first 32.
+/// Returns where the walk is after it, and where its next token goes: a whole walk would go through the memory, and it would wait there.
+@inline(never)
+@overflow(wrap)
+priv fn Walk.go_slowly(w: Walk, data: [u8], base: u64, first: u64, place: u64, back: u64, known: u64, mut desk: Desk) -> (u64, u64) {
+    if place >= w.end || known < 4 {
+        if place < w.end && first - w.at < FAR_ON {
+            // The hash was that of other bytes: this place is not looked at again.
+            desk.marks[first >> 3] = desk.marks[first >> 3] & ~(1u64 << (first & 7)).to_u8()
+            return (w.at, w.made)
+        }
+        let end = std.num.min(w.end, w.at + FAR_ON)
+        return (end, desk.spell(data, base + w.at, end - w.at, w.made))
+    }
+    let length = if known == 32 { length_from(data, base + place, back + 1, 32) } else { known }
+    let made = desk.spell(data, base + w.at, place - w.at, w.made)
+    desk.walked[made] = copy_token(length.to_u32(), back.to_u32())
+    (place + length, made + 1)
+}
+
+/// How many bytes from `from` on are as those `far` before, up to the longest copy or to the end of the input, if `known` are.
+@overflow(wrap)
+fn length_from(data: [u8], from: u64, far: u64, known: u64) -> u64 {
+    let most = std.num.min(data.len() - from, LONGEST)
+    let n = known
+    while n + 32 <= most {
+        let same = (std.simd.u8x32.load(data, from + n) == std.simd.u8x32.load(data, from + n - far)).bitmask()
+        if ~same != 0 { return n + (~same).trailing_zeros().to_u64() }
+        n += 32
+    }
+    while n < most && data[from + n] == data[from + n - far] { n += 1 }
+    n
+}
+
+/// Makes the tokens of the `n` literals from `from` on, one at least, and returns where they end. Writes some of them in vain.
+@overflow(wrap)
+priv fn Desk.spell(mut d: Desk, data: [u8], from: u64, n: u64, made: u64) -> u64 {
+    let pairs = std.simd.u8x32.from_array(PAIRS)
+    let i: u64 = 0
+    while i < n {
+        let two = std.simd.u8x32.swizzle(twice(std.simd.u8x16.load(data, from + i)), pairs)
+        std.simd.u32x8.store_slice(std.simd.u32x8.from_u8_bits(two) | std.simd.u32x8.splat(PAIR), mut d.walked, made + i / 2)
+        i += 16
+    }
+    if n & 1 == 0 { return made + n / 2 }
+    d.walked[made + n / 2] = data[from + n - 1].to_u32()
+    made + n / 2 + 1
+}
+
+/// Puts the tokens of the pieces one after another, from the place `done` on, as [[Walks.join]]. Returns the place that they get to, and where in
+/// `tokens` they end.
+@inline(never)
+@overflow(wrap)
+fn Desk.join(d: Desk, data: [u8], base: u64, done: u64, mut tokens: [u32], start: u64) -> (u64, u64) {
+    let end = done
+    let made = start
+    for piece in 0..std.num.min(d.pieces, LITTLE_PIECES) {
+        let from = d.room_of(piece)
+        let to = from + d.counts[piece]
+        // What the last copy already has.
+        let place = d.starts[piece]
+        while place < end && from < to {
+            let token = d.walked[from]
+            from += 1
+            let length = if token & PAIR != 0 { 2 } else { length_of(token) }
+            place += length
+            if place <= end { continue }
+            let rest = place - end
+            if token & PAIR == 0 && rest >= SHORTEST {
+                // What there is before it has the same distance if that copy ended only because it was as long as they can be.
+                if length == LONGEST && made > start && is_same_way(tokens[made - 1], token) {
+                    made -= 1
+                    rest += length_of(tokens[made])
+                }
+                if rest > LONGEST {
+                    let more = if rest < LONGEST + SHORTEST { LONGEST - SHORTEST } else { LONGEST }
+                    tokens[made] = token + (more - length_of(token)).to_u32()
+                    made += 1
+                    rest -= more
+                }
+                tokens[made] = token + (rest - length_of(token)).to_u32()
+                made += 1
+            } else {
+                for i in 0..rest {
+                    tokens[made] = data[base + end + i].to_u32()
+                    made += 1
+                }
+            }
+            end = place
+        }
+        let i = from
+        while i < to {
+            std.simd.u32x8.store_slice(std.simd.u32x8.load_slice(d.walked, i), mut tokens, made + i - from)
+            i += 8
+        }
+        made += to - from
+        end = std.num.max(end, d.ends[piece])
+    }
+    (end, made)
+}
