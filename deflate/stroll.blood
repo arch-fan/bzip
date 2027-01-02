@@ -46,7 +46,7 @@ priv fn Desk.room_of(d: Desk, piece: u64) -> u64 { d.starts[piece & 15] / 2 + pi
 
 /// Cuts in pieces the places from `from` to `end`, and makes the tokens of each one. Returns how many there are.
 @overflow(wrap)
-fn Desk.walk<How: Deciding>(mut d: Desk, data: [u8], base: u64, from: u64, end: u64) -> u64 {
+fn Desk.walk(mut d: Desk, data: [u8], base: u64, from: u64, end: u64, level: u8) -> u64 {
     let (at, i): (u64, u64) = (from, 0)
     while at < end && i < LITTLE_PIECES {
         let left = end - at
@@ -62,37 +62,102 @@ fn Desk.walk<How: Deciding>(mut d: Desk, data: [u8], base: u64, from: u64, end: 
     // At the end there is always a copy, for the walks to stop.
     let marks = std.bytes.load_u64_le(d.marks, end >> 3) | ~0u64 << (end & 7)
     std.bytes.store_u64_le_slice(mut d.marks, end >> 3, marks)
-    d.go<How>(data, base)
+    match level {
+        2 => d.go_first(data, base)
+        3 => d.go_longest(data, base)
+        _ => d.go_best(data, base)
+    }
     let all: u64 = 0
     for piece in 0..i { all += d.counts[piece & 15] }
     all
 }
 
-/// Makes the tokens of each piece, from its start on. There are `base` bytes of the input before the part.
+/// Makes the tokens of each piece, from its start on, with the first copy that there is. There are `base` bytes of the input before the part.
+///
+/// There is one of these loops for each level, and what they use has no more than one function inside. Blood compiles the library in pieces, and only
+/// takes to each one what it uses of the others up to two functions down. What is further, even if it is always to be inlined, can stay as a call, and
+/// then all goes through the memory: it took 10 % longer, or not, by how the functions were called.
 @inline(never)
 @overflow(wrap)
-priv fn Desk.go<How: Deciding>(mut d: Desk, data: [u8], base: u64) {
+priv fn Desk.go_first(mut d: Desk, data: [u8], base: u64) {
     // Said once here, it is not looked at in each step.
     if data.len() < 32 { return }
-    let none = Walk { at: 1, end: 0, made: 0, piece: LITTLE_PIECES }
-    let (a, b, c, e) = (none, none, none, none)
-    loop {
-        if a.at >= a.end || b.at >= b.end || c.at >= c.end || e.at >= e.end {
-            // One by one: all at once they would go through the memory, and wait there.
-            if a.at >= a.end { a = d.move_on(a) }
-            if b.at >= b.end { b = d.move_on(b) }
-            if c.at >= c.end { c = d.move_on(c) }
-            if e.at >= e.end { e = d.move_on(e) }
-            // Where there are no pieces left, a walk does the same as one that goes on, again.
-            let other = if a.at < a.end { a } else if b.at < b.end { b } else if c.at < c.end { c } else { e }
-            if other.at >= other.end { return }
-            if a.at >= a.end { a = other }
-            if b.at >= b.end { b = other }
-            if c.at >= c.end { c = other }
-            if e.at >= e.end { e = other }
-        }
-        How.step_all(data, base, mut d, mut a, mut b, mut c, mut e)
+    let (a, b, c, e) = (NO_WALK, NO_WALK, NO_WALK, NO_WALK)
+    while d.has_walks(mut a, mut b, mut c, mut e) {
+        // One after another, for what each one knows to stay in the registers.
+        let (first, back) = a.first_in(d)
+        a.go_to(data, base, first, first, back, mut d)
+        let (first, back) = b.first_in(d)
+        b.go_to(data, base, first, first, back, mut d)
+        let (first, back) = c.first_in(d)
+        c.go_to(data, base, first, first, back, mut d)
+        let (first, back) = e.first_in(d)
+        e.go_to(data, base, first, first, back, mut d)
     }
+}
+
+/// The same with the longest of two: the first one, and that of the last place, of the four after it, that is not as far as that of the place before.
+/// It looks at half as much as [[Desk.go_best]], and what comes out is some 1 % longer.
+@inline(never)
+@overflow(wrap)
+priv fn Desk.go_longest(mut d: Desk, data: [u8], base: u64) {
+    if data.len() < 32 { return }
+    let (a, b, c, e) = (NO_WALK, NO_WALK, NO_WALK, NO_WALK)
+    while d.has_walks(mut a, mut b, mut c, mut e) {
+        let (first, place, back) = a.longest_in(data, base, d)
+        a.go_to(data, base, first, place, back, mut d)
+        let (first, place, back) = b.longest_in(data, base, d)
+        b.go_to(data, base, first, place, back, mut d)
+        let (first, place, back) = c.longest_in(data, base, d)
+        c.go_to(data, base, first, place, back, mut d)
+        let (first, place, back) = e.longest_in(data, base, d)
+        e.go_to(data, base, first, place, back, mut d)
+    }
+}
+
+/// The same with the best of four: the first one, and the first three in the seven places after it that are not as far as that of the place before.
+/// All the places of a copy say that it is as far, so these say as much as looking at the eight of them, and it is half of the work.
+@inline(never)
+@overflow(wrap)
+priv fn Desk.go_best(mut d: Desk, data: [u8], base: u64) {
+    if data.len() < 32 { return }
+    let (a, b, c, e) = (NO_WALK, NO_WALK, NO_WALK, NO_WALK)
+    while d.has_walks(mut a, mut b, mut c, mut e) {
+        let (one, two, three, four) = (a.look(base, d), b.look(base, d), c.look(base, d), e.look(base, d))
+        let same = lanes_of(
+            same_as_four(data, base + one.first - 1, one.from), same_as_four(data, base + two.first - 1, two.from),
+            same_as_four(data, base + three.first - 1, three.from), same_as_four(data, base + four.first - 1, four.from),
+        )
+        let backs = lanes_of(one.backs, two.backs, three.backs, four.backs)
+        let (starts, picks) = best_of(same, lanes_of(one.up_to, two.up_to, three.up_to, four.up_to), backs)
+        a.go_to(data, base, one.first, one.first + picked_of(starts[0], picks[0]), picked_of(one.backs, picks[0]), mut d)
+        b.go_to(data, base, two.first, two.first + picked_of(starts[1], picks[1]), picked_of(two.backs, picks[1]), mut d)
+        c.go_to(data, base, three.first, three.first + picked_of(starts[2], picks[2]), picked_of(three.backs, picks[2]), mut d)
+        e.go_to(data, base, four.first, four.first + picked_of(starts[3], picks[3]), picked_of(four.backs, picks[3]), mut d)
+    }
+}
+
+/// A walk that has ended, and has no piece.
+priv const NO_WALK: Walk = Walk { at: 1, end: 0, made: 0, piece: LITTLE_PIECES }
+
+/// Gives another piece to the walks that have ended theirs. Returns whether there is any with something to do.
+@inline(always)
+@overflow(wrap)
+priv fn Desk.has_walks(mut d: Desk, mut a: Walk, mut b: Walk, mut c: Walk, mut e: Walk) -> bool {
+    if a.at < a.end && b.at < b.end && c.at < c.end && e.at < e.end { return true }
+    // One by one: all at once they would go through the memory, and wait there.
+    if a.at >= a.end { a = d.move_on(a) }
+    if b.at >= b.end { b = d.move_on(b) }
+    if c.at >= c.end { c = d.move_on(c) }
+    if e.at >= e.end { e = d.move_on(e) }
+    // Where there are no pieces left, a walk does the same as one that goes on, again.
+    let other = if a.at < a.end { a } else if b.at < b.end { b } else if c.at < c.end { c } else { e }
+    if other.at >= other.end { return false }
+    if a.at >= a.end { a = other }
+    if b.at >= b.end { b = other }
+    if c.at >= c.end { c = other }
+    if e.at >= e.end { e = other }
+    true
 }
 
 /// Ends the piece of that walk, and gives it the next one. If there is none, the walk stays as it is.
@@ -109,61 +174,13 @@ priv fn Desk.move_on(mut d: Desk, w: Walk) -> Walk {
     Walk { at: d.starts[next & 15], end: d.starts[next + 1 & 15], made: d.room_of(next), piece: next }
 }
 
-/// Which copy each walk takes.
-trait Deciding {
-    /// Whether it looks at where the distance changes.
-    fn has_turns() -> bool
-    /// Each one goes to the end of its next copy, or to that of its piece.
-    fn step_all(data: [u8], base: u64, mut desk: Desk, mut a: Walk, mut b: Walk, mut c: Walk, mut d: Walk)
-}
-
-/// The first one that there is.
-@derive(Copy)
-struct OfOne {}
-
-impl Deciding for OfOne {
-    fn has_turns() -> bool { false }
-
-    @inline(always)
-    @overflow(wrap)
-    fn step_all(data: [u8], base: u64, mut desk: Desk, mut a: Walk, mut b: Walk, mut c: Walk, mut d: Walk) {
-        // One after another, for what each one knows to stay in the registers.
-        let (first, back) = a.first_in(desk)
-        a.go_to(data, base, first, first, back, mut desk)
-        let (first, back) = b.first_in(desk)
-        b.go_to(data, base, first, first, back, mut desk)
-        let (first, back) = c.first_in(desk)
-        c.go_to(data, base, first, first, back, mut desk)
-        let (first, back) = d.first_in(desk)
-        d.go_to(data, base, first, first, back, mut desk)
-    }
-}
-
-/// The best of four: the first one, and the first three in the seven places after it that are not as far as that of the place before. All the
-/// places of a copy say that it is as far, so these say as much as looking at the eight of them, and it is half of the work.
-@derive(Copy)
-struct OfTurns {}
-
-impl Deciding for OfTurns {
-    fn has_turns() -> bool { true }
-
-    @inline(always)
-    @overflow(wrap)
-    fn step_all(data: [u8], base: u64, mut desk: Desk, mut a: Walk, mut b: Walk, mut c: Walk, mut d: Walk) {
-        let (one, two, three, four) = (a.look(data, base, desk), b.look(data, base, desk), c.look(data, base, desk), d.look(data, base, desk))
-        let backs = lanes_of(one.backs, two.backs, three.backs, four.backs)
-        let (starts, picks) = best_of(
-            lanes_of(one.same, two.same, three.same, four.same), lanes_of(one.up_to, two.up_to, three.up_to, four.up_to), backs,
-        )
-        a.follow(data, base, one, starts[0], picks[0], mut desk)
-        b.follow(data, base, two, starts[1], picks[1], mut desk)
-        c.follow(data, base, three, starts[2], picks[2], mut desk)
-        d.follow(data, base, four, starts[3], picks[3], mut desk)
-    }
-}
-
 @inline(always)
 priv fn lanes_of(a: u64, b: u64, c: u64, d: u64) -> simd<u16, 16> { quarters(std.simd.u64x4.from_array([a, b, c, d])) }
+
+/// Of four of 16 bits, the one that the two lowest bits of `pick` say.
+@inline(always)
+@overflow(wrap)
+priv fn picked_of(four: u64, pick: u64) -> u64 { four >> (pick & 3) * 16 & 0xffff }
 
 /// How many places without a copy a walk goes over at once.
 priv const FAR_ON: u64 = 56
@@ -182,13 +199,43 @@ priv fn Walk.first_in(w: Walk, desk: Desk) -> (u64, u64) {
     (first, desk.back_at(first))
 }
 
+/// With so many literals more before it, a copy is not better for being longer.
+priv const TOO_MANY: u64 = 3
+
+/// The place of the next copy, where the longest one of the two starts, and how far that one is, minus 1. The second one can start before the
+/// place that says how far it is: what was last with the bytes from there on could be another one.
+@inline(always)
+@overflow(wrap)
+priv fn Walk.longest_in(w: Walk, data: [u8], base: u64, desk: Desk) -> (u64, u64, u64) {
+    let at = w.at & (LITTLE_PART - 1)
+    let n = up_to_next(desk, at)
+    let first = at + n
+    // If there is none, the first one again.
+    let turns = std.bytes.load_u64_le(desk.turns, at >> 3) >> (at & 7) >> n & 30
+    let more = 63 - (turns | 1).leading_zeros()
+    let (back, other) = (desk.back_at(first), desk.back_at(first + more))
+    if data.len() < 32 { return (first, first, back) }
+    let last = data.len() - 32
+    let own = base + first
+    // What would be before the input is after its end here.
+    let (one, two) = (own - 1 - back, own - 1 - other)
+    if own > last || one > last || two > last { return (first, first, back) }
+    let mine = std.simd.u8x32.load(data, own)
+    let length = (~(mine == std.simd.u8x32.load(data, one)).bitmask()).trailing_zeros().to_u64()
+    let off = (~(mine == std.simd.u8x32.load(data, two)).bitmask()).to_u64()
+    let start = 64 - (off & ((1 << more) - 1)).leading_zeros()
+    let end = more + (off >> more | 1 << 32).trailing_zeros()
+    let is_other = end - start > length && start < TOO_MANY
+    (first, if is_other { first + start } else { first }, if is_other { other } else { back })
+}
+
 /// What a walk sees from where it is: the place of the next copy, and of the four that it looks at, in 16 bits each one, how far they are, minus
-/// 1, which bytes from the one before that place on are those of the copy, and the bits up to the place of each one.
+/// 1, where the byte before that place comes from, and the bits up to the place of each one.
 @derive(Copy)
 priv struct View {
     first: u64
     backs: u64
-    same: u64
+    from: u64
     up_to: u64
 }
 
@@ -219,18 +266,17 @@ priv fn patterns() -> [u8; 2048] {
 
 @inline(always)
 @overflow(wrap)
-priv fn Walk.look(w: Walk, data: [u8], base: u64, desk: Desk) -> View {
+priv fn Walk.look(w: Walk, base: u64, desk: Desk) -> View {
     let at = w.at & (LITTLE_PART - 1)
     let n = up_to_next(desk, at)
     let first = at + n
     let pattern = std.bytes.load_u64_le(desk.turns, at >> 3) >> (at & 7) >> n >> 1 & 127
     let turns = std.simd.u8x16.load(TURNS, pattern * 16)
     let backs = std.simd.u16x16.from_u8_bits(twice(std.simd.u8x16.swizzle(std.simd.u8x16.load(desk.backs, first * 2), turns)))
-    // Where the byte before the first place comes from, for each one. Those that would be before the input are after its end here.
+    // Those that would be before the input are after its end here.
     let from = std.simd.u16x16.splat((base + first - 2).to_u16()) - backs
     View {
-        first, backs: whole(backs).lane(0), same: same_as_four(data, base + first - 1, whole(from).lane(0)),
-        up_to: std.simd.u64x2.from_u8_bits(turns).lane(1),
+        first, backs: whole(backs).lane(0), from: whole(from).lane(0), up_to: std.simd.u64x2.from_u8_bits(turns).lane(1),
     }
 }
 
@@ -280,14 +326,6 @@ priv fn best_of(same: simd<u16, 16>, up_to: simd<u16, 16>, backs: simd<u16, 16>)
     best = least_of(best, swapped(best, BY_TWOS))
     best = least_of(best, swapped(best, BY_ONES))
     (std.simd.u64x4.to_array(whole(start)), std.simd.u64x4.to_array(whole(best)))
-}
-
-/// Goes to the end of the copy that `pick` says.
-@inline(always)
-@overflow(wrap)
-priv fn Walk.follow(mut w: Walk, data: [u8], base: u64, seen: View, starts: u64, pick: u64, mut desk: Desk) {
-    let shift = (pick & 3) * 16
-    w.go_to(data, base, seen.first, seen.first + (starts >> shift & 7), seen.backs >> shift & 0xffff, mut desk)
 }
 
 /// Goes to the end of the copy of the place `place`, which is `back + 1` before, or some literals on if there is none near. `first` is the first

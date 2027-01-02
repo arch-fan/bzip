@@ -51,17 +51,7 @@ fn all_ways() -> Vec<bzip.EncodeOptions> {
     all
 }
 
-/// The same, and with little memory, which is only for what is given whole.
-fn whole_ways() -> Vec<bzip.EncodeOptions> {
-    let all = all_ways()
-    all.push(.{ level: 4, saves_memory: true })
-    all
-}
-
-fn name_of(options: bzip.EncodeOptions) -> str {
-    if !options.copies { return "without copies" }
-    "level ${options.level}${if options.saves_memory { " with little memory" } else { "" }}"
-}
+fn name_of(options: bzip.EncodeOptions) -> str { if options.copies { "level ${options.level}" } else { "without copies" } }
 
 /// Every case, in the order of the report.
 fn all_cases() -> Vec<Case> needs { std.sys.Fs } fails { Failed } {

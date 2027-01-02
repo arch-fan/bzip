@@ -1,10 +1,9 @@
 namespace bzip
 
-/// Every way to compress: each level, without copies, and with little memory.
+/// Every way to compress: each level, and without copies.
 fn all_ways() -> Vec<EncodeOptions> {
     let all: Vec<EncodeOptions> = [EncodeOptions { level: Level(level) } for level in MIN_LEVEL..MAX_LEVEL + 1]
     all.push(EncodeOptions { copies: false })
-    all.push(EncodeOptions { level: 4, saves_memory: true })
     all
 }
 
@@ -54,7 +53,7 @@ test "goes around: bytes without order" {
 }
 
 /// These sizes are those that the search changes at, and around where it stops looking for copies.
-test "goes around with little memory, whatever the size" {
+test "a short input goes around, whatever the size" {
     let (c, d) = (Compressor.new(), Decompressor.new())
     for size in [
         0u64, 1, 3, 4, 5, 7, 8, 9, 31, 32, 33, 34, 39, 40, 41, 63, 64, 65, 66, 95, 96, 97, 127, 255, 256, 257, 1023, 1025, 4095, 4096, 4097,
@@ -66,28 +65,28 @@ test "goes around with little memory, whatever the size" {
         twice.push_bytes(same)
         let text = words(size + 1, size)
         text.truncate(size)
-        for bytes in [Vec.filled(size, 7u8), text, disorder(size + 1, size), twice] { goes_around_saving(mut c, mut d, bytes)? }
+        for bytes in [Vec.filled(size, 7u8), text, disorder(size + 1, size), twice] { goes_around_short(mut c, mut d, bytes)? }
     }
 }
 
-test "goes around with little memory: the same again from near and from far" {
+test "a short input goes around: the same again from near and from far" {
     let (c, d) = (Compressor.new(), Decompressor.new())
     for period in [1u64, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 33, 257, 258, 259, 4095, 4096, 4097, 4098, 8192, 32_767, 32_768, 32_769] {
         let once = disorder(period, period)
         let bytes: Vec<u8> = []
         for i in 0..40_000u64 { bytes.push(once[i % period]) }
-        goes_around_saving(mut c, mut d, bytes)?
+        goes_around_short(mut c, mut d, bytes)?
         // With something that is never the same in between, and with the end of each length.
         for i in 0..bytes.len() / 97 { bytes[i * 97] = (i * 31 + i / 256).to_u8() }
         for less in 0..40u64 {
             bytes.truncate(40_000 - less * 7)
-            goes_around_saving(mut c, mut d, bytes)?
+            goes_around_short(mut c, mut d, bytes)?
         }
     }
 }
 
 /// Where there has been no copy for long it leaves out most places, and even so it has to come upon one, however far it is.
-test "with little memory, what comes again in the middle of noise is found" {
+test "in a short input, what comes again in the middle of noise is found" {
     let (c, d) = (Compressor.new(), Decompressor.new())
     let once = disorder(1, 4096)
     for more in 0..40u64 {
@@ -96,28 +95,28 @@ test "with little memory, what comes again in the middle of noise is found" {
         bytes.push_bytes(disorder(3, 8192 + more))
         bytes.push_bytes(once)
         bytes.push_bytes(disorder(4, 2000))
-        goes_around_saving(mut c, mut d, bytes)?
-        let usual = compress_with_options(bytes, EncodeOptions { level: 4 }).len()
-        assert compress_with_options(bytes, EncodeOptions { level: 4, saves_memory: true }).len() < usual + usual / 50
+        goes_around_short(mut c, mut d, bytes)?
+        let usual = size_of_stream(bytes)
+        assert compress_with_options(bytes, EncodeOptions { level: 4 }).len() < usual + usual / 50
     }
 }
 
 /// What is before the first copy is not written until there is one, and it can be just where a part of the input starts.
-test "with little memory, the first copy can be anywhere" {
+test "in a short input, the first copy can be anywhere" {
     let (c, d) = (Compressor.new(), Decompressor.new())
     for before in [64u64, 255, 256, 257, 4056, 4095, 4096, 4097, 8192, 12_288] {
         for size in [5u64, 40, 300, 5000] {
             let bytes = disorder(before, before)
             for i in 0..size { bytes.push(bytes[i]) }
-            goes_around_saving(mut c, mut d, bytes)?
+            goes_around_short(mut c, mut d, bytes)?
             bytes.push_bytes(disorder(size, 100))
-            goes_around_saving(mut c, mut d, bytes)?
+            goes_around_short(mut c, mut d, bytes)?
         }
     }
 }
 
 /// A copy that goes on for long is not looked for again, until it ends: at any place, and with others inside.
-test "with little memory, a long copy ends where it has to" {
+test "in a short input, a long copy ends where it has to" {
     let (c, d) = (Compressor.new(), Decompressor.new())
     for period in [1u64, 3, 31, 700, 5000] {
         let once = words(period, period)
@@ -127,18 +126,28 @@ test "with little memory, a long copy ends where it has to" {
             for i in 0..end { bytes.push(once[i % once.len()]) }
             bytes.push_bytes(disorder(end, 700))
             for i in 0..9000u64 { bytes.push(once[(i + 1) % once.len()]) }
-            goes_around_saving(mut c, mut d, bytes)?
-            let usual = compress_with_options(bytes, EncodeOptions { level: 4 }).len()
+            goes_around_short(mut c, mut d, bytes)?
+            let usual = size_of_stream(bytes)
             // What has no order takes more here, since all is in the same block.
-            assert compress_with_options(bytes, EncodeOptions { level: 4, saves_memory: true }).len() < usual + usual / 8
+            assert compress_with_options(bytes, EncodeOptions { level: 4 }).len() < usual + usual / 8
         }
     }
 }
 
-/// As [[goes_around]], at the levels that save memory. What is kept from one input to the next one changes nothing.
-priv fn goes_around_saving(mut c: Compressor, mut d: Decompressor, bytes: [u8]) fails { Error } {
+/// How many bytes it is at level 4 from an [[Encoder]], which has the search of the large inputs for all of them.
+priv fn size_of_stream(bytes: [u8]) -> u64 {
+    let e = Encoder.new(EncodeOptions { level: 4 })
+    let out: Vec<u8> = []
+    e.push(bytes, mut out)
+    e.finish(mut out)
+    out.len()
+}
+
+/// As [[goes_around]], at the levels that have a search for short inputs, and in both of the ways to get there. What is kept from one input to the
+/// next one changes nothing.
+priv fn goes_around_short(mut c: Compressor, mut d: Decompressor, bytes: [u8]) fails { Error } {
     for (level, format) in [(2u8, Format.Zlib), (3, .Deflate), (4, .Gzip)] {
-        let options = EncodeOptions { level: Level(level), format, saves_memory: true }
+        let options = EncodeOptions { level: Level(level), format }
         let packed: Vec<u8> = [9]
         let size = compress_into(bytes, mut packed, options)
         assert packed[0] == 9 && packed.len() == size + 1 && size <= compress_bound(bytes.len(), format)

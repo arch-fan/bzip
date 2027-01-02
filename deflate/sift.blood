@@ -21,7 +21,9 @@ priv const EMPTY: [u32; 512] = [NOBODY; 512]
 
 /// The table, and what is known of the last stretches.
 struct Sieve {
+    /// Of which only 2^`bits` entries are used.
     table: Vec<u32>
+    bits: u64
     /// How many there were without a copy.
     quiet: u64
     /// How far the last copy of the last one is, or 0 if it has none at its end, and how many have gone on with that one, all of them.
@@ -29,18 +31,24 @@ struct Sieve {
     steady: u64
 }
 
-/// For an input of `size` bytes, 8 at least.
-fn Sieve.new(size: u64) -> Sieve {
-    let table: Vec<u32> = []
-    grow(mut table, 1 << std.num.clamp(place_bits(size), 8, FEW_BITS), EMPTY)
-    Sieve { table, quiet: 0, far: 0, steady: 0 }
+fn Sieve.new() -> Sieve { Sieve { table: [], bits: 0, quiet: 0, far: 0, steady: 0 } }
+
+/// Forgets what it had, for an input of `size` bytes, 8 at least.
+fn Sieve.restart(mut s: Sieve, size: u64) {
+    s.bits = std.num.clamp(place_bits(size), 8, FEW_BITS)
+    std.slice.fill(mut s.table[0..std.num.min(s.table.len(), 1 << s.bits)], NOBODY)
+    grow(mut s.table, 1 << s.bits, EMPTY)
+    s.quiet = 0
+    s.far = 0
+    s.steady = 0
 }
 
-/// Leaves in `desk` what there is for each one of the `size` places from `at` on, as `How` needs it. Returns whether there could be any copy.
+/// Leaves in `desk` what there is for each one of the `size` places from `at` on, and if it `HasTurns`, also where the distance changes. Returns
+/// whether there could be any copy.
 @inline(never)
 @overflow(wrap)
-fn Sieve.sift<How: Deciding>(mut s: Sieve, data: [u8], at: u64, size: u64, mut desk: Desk) -> bool {
-    let table = s.table.view_of_mut()
+fn Sieve.sift<HasTurns: Flag>(mut s: Sieve, data: [u8], at: u64, size: u64, mut desk: Desk) -> bool {
+    let table = s.table.items.slice_mut(0, 1 << s.bits)
     if table.len() < 2 { return false }
     let slots = [0u8; 1024]
     let entries = [0u8; 1024]
@@ -91,7 +99,7 @@ fn Sieve.sift<How: Deciding>(mut s: Sieve, data: [u8], at: u64, size: u64, mut d
             // Those that are not in the window have the highest bit.
             let backs = packed_far(first, second) - all16(1)
             last = (backs < all16(0x8000)).bitmask()
-            if How.has_turns() {
+            if HasTurns.is_on() {
                 let turns = last & ~(backs == after(before, backs)).bitmask()
                 before = backs
                 std.bytes.store_u16_le_slice(mut desk.turns, place >> 3, turns.to_u16())
@@ -138,8 +146,9 @@ priv fn eight_from(place: u64) -> simd<u32, 8> {
     std.simd.u32x8.splat(place.to_u32() + ALWAYS) + std.simd.u32x8.from_array([0, 1, 2, 3, 4, 5, 6, 7])
 }
 
-/// The slot of each place of a stretch, and what to leave there. `data` has 16 bytes more.
-@inline(always)
+/// The slot of each place of a stretch, and what to leave there. `data` has 16 bytes more. Apart, for what it uses to be joined to it: see
+/// [[Desk.go_first]].
+@inline(never)
 @overflow(wrap)
 priv fn hash_stretch(data: [u8], start: u64, mut slots: [u8; 1024], mut entries: [u8; 1024]) {
     if data.len() != STRETCH + 16 { return }

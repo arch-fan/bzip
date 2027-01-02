@@ -562,12 +562,17 @@ priv fn hash(
     }
 }
 
-/// The same 16 bytes in both halves.
+/// The same 16 bytes in both halves. It is written as if they went through the memory, but they don't. It does not use [[both_of]], for the reason
+/// that [[Desk.go_first]] says.
 @inline(always)
-fn twice(half: simd<u8, 16>) -> simd<u8, 32> { both_of(half, half) }
+fn twice(half: simd<u8, 16>) -> simd<u8, 32> {
+    let both = [0u8; 32]
+    std.simd.u8x16.store(half, mut both, 0)
+    std.simd.u8x16.store(half, mut both, 16)
+    std.simd.u8x32.load(both, 0)
+}
 
-/// One after the other. It is written as if they went through the memory, but they don't. To put the bytes one by one is the same for the processor,
-/// and not for the compiler: with so much to do for each use, if there are many it leaves this as a function apart, and then they do go.
+/// One after the other.
 @inline(always)
 fn both_of(first: simd<u8, 16>, second: simd<u8, 16>) -> simd<u8, 32> {
     let both = [0u8; 32]

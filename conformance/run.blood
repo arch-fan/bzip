@@ -25,7 +25,7 @@ fn run_case(c: Case) needs { Others, std.sys.Fs, std.tasks.Tasks } fails { Faile
 
 priv fn run_file(input: [u8]) needs { Others, std.tasks.Tasks } fails { Failed } {
     let c = bzip.Compressor.new()
-    for way in whole_ways() {
+    for way in all_ways() {
         let options: bzip.EncodeOptions = .{ format: FORMATS[way.level.to_u64() % 3], ..way }
         let stream: Vec<u8> = []
         let _ = c.compress_into(input, mut stream, options)

@@ -54,9 +54,9 @@ And for each one that it writes:
 
 | Group | What it has |
 | --- | --- |
-| `files` | 181 public files, at every level, without copies and with little memory: those of web pages in packages of npm, and the Canterbury and Calgary corpora. |
+| `files` | 181 public files, at every level and without copies: those of web pages in packages of npm, and the Canterbury and Calgary corpora. |
 | `others` | The same files, compressed in every way of the other libraries. |
-| `random` | Random data, levels, formats, with copies or without, with little memory or not, size hints, `push` sizes and flushes from fixed seeds. The data is a mix of words, noise, runs, tables, and copies from around the edge of the window. |
+| `random` | Random data, levels, formats, with copies or without, size hints, `push` sizes and flushes from fixed seeds. The data is a mix of words, noise, runs, tables, and copies from around the edge of the window. |
 | `broken` | 2,000 streams of every library, each one damaged in 25 ways: bits changed, bytes taken out, added or repeated, an end that is missing, two files that are joined. And 200 of over 2 MB, damaged in 15 ways each, that several threads have to open or refuse as one does: in pieces of any size, after the same bytes. |
 | `vectors` | Streams made by hand, at the edge of what is allowed or just over it. Those of zlib's `infcover.c` and others like them. |
 | `long-streams` | At every level and without copies: streams much longer than the window, in pieces and by several threads, that must take about the same as at once. Several threads have to write the same in pieces as at once. And one of more than 4 GiB, whose size does not fit in the 32 bits that gzip has for it, with one thread and with several. |

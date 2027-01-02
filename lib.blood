@@ -251,10 +251,6 @@ pub struct EncodeOptions {
     /// About how many bytes an [[Encoder]] will be given, or 0 if nobody knows: with few, it takes less memory. Any number may come
     /// after all.
     pub size_hint: u64 = 0
-    /// Whether an input of up to 40 KB that is given whole, at levels 2 to 4, is compressed with little memory. It takes less time too, above all in
-    /// a program that compresses one and ends, where waiting for the system to give the memory is most of it. What comes out is about as long, but
-    /// not the same. It changes nothing in an [[Encoder]], nor with several threads.
-    pub saves_memory: bool = false
 }
 
 /// gzip at level 6.
@@ -276,10 +272,11 @@ pub fn compress_into(input: [u8], mut out: Vec<u8>, options: EncodeOptions = Enc
         let c = new_compressor(true)
         return c.compress_into(input, mut out, options)
     }
-    // The same without what a compressor keeps, which is not used.
+    // What [[Compressor.compress_into]] does, without all that it keeps for the rest: the memory of it takes longer than what there is to do.
     let before = out.len()
     bzip.frame.write_header(options, mut out)
-    bzip.deflate.compress_short(input, options.level, mut out)
+    let search = bzip.deflate.Short.new()
+    search.compress(input, options.level, mut out)
     let sum = bzip.frame.new_sum(options.format)
     sum.add(input, input.len())
     bzip.frame.write_trailer(options.format, sum.value, input.len(), mut out)
@@ -293,10 +290,9 @@ pub fn compress_into(input: [u8], mut out: Vec<u8>, options: EncodeOptions = Enc
 /// provide { std.sys.Host, std.tasks.PoolTasks } { run()? }
 /// ```
 pub fn compress_parallel(input: [u8], options: EncodeOptions) -> Vec<u8> needs { std.tasks.Tasks } {
-    let own = bzip.parallel.options_of(options)
     // A single piece is for a single thread.
-    if input.len() <= bzip.parallel.piece_size(own) { return compress_with_options(input, own) }
-    bzip.parallel.compress(input, own)
+    if input.len() <= bzip.parallel.piece_size(options) { return compress_with_options(input, options) }
+    bzip.parallel.compress(input, options)
 }
 
 /// The most bytes that an input of `size` bytes compresses to, at any level, if it is whole: a few more than it has.

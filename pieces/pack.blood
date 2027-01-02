@@ -44,8 +44,7 @@ struct PackDesk {
 
 fn PackDesk.new(options: bzip.EncodeOptions) -> PackDesk needs { std.tasks.Tasks } {
     PackDesk {
-        options: bzip.parallel.options_of(options), piece: bzip.parallel.piece_size(options),
-        threads: std.num.min(std.tasks.Tasks.width(), MOST_THREADS),
+        options, piece: bzip.parallel.piece_size(options), threads: std.num.min(std.tasks.Tasks.width(), MOST_THREADS),
         queue: std.sync.Mutex.new(Queue { todo: [], next: 0, made: [], first: 0, spare: [], spare_made: [], is_awaited: false, is_over: false }),
         start: std.sync.Semaphore.new(0), bell: std.sync.Semaphore.new(0), ready: std.sync.Semaphore.new(0),
     }

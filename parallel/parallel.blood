@@ -9,10 +9,6 @@ const PIECE: u64 = 16 * bzip.deflate.MOST_RAW
 /// that go from one thread to another are still in the cache.
 fn piece_size(options: bzip.EncodeOptions) -> u64 { if options.copies { PIECE } else { PIECE / 2 } }
 
-/// What the pieces are compressed with. None of them saves memory: it would be only the last one, if it is short, and each thread has its own
-/// already.
-fn options_of(options: bzip.EncodeOptions) -> bzip.EncodeOptions { bzip.EncodeOptions { saves_memory: false, ..options } }
-
 /// How much of what comes out each thread puts together at a time.
 priv const SHARE: u64 = 262144
 
