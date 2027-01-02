@@ -268,8 +268,19 @@ pub fn compress_with_options(input: [u8], options: EncodeOptions) -> Vec<u8> {
 
 /// Appends to `out` what [[compress_with_options]] returns, and returns how many bytes that is.
 pub fn compress_into(input: [u8], mut out: Vec<u8>, options: EncodeOptions = EncodeOptions {}) -> u64 {
-    let c = new_compressor(true)
-    c.compress_into(input, mut out, options)
+    if !bzip.deflate.is_short(options, input.len()) {
+        let c = new_compressor(true)
+        return c.compress_into(input, mut out, options)
+    }
+    // What [[Compressor.compress_into]] does, without all that it keeps for the rest: the memory of it takes longer than what there is to do.
+    let before = out.len()
+    bzip.frame.write_header(options, mut out)
+    let search = bzip.deflate.Short.new()
+    search.compress(input, options.level, mut out)
+    let sum = bzip.frame.new_sum(options.format)
+    sum.add(input, input.len())
+    bzip.frame.write_trailer(options.format, sum.value, input.len(), mut out)
+    out.len() - before
 }
 
 /// What [[compress_with_options]] returns, by several threads, for large inputs: they share it out in pieces of a megabyte, and the output is up to

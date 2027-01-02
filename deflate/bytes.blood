@@ -38,7 +38,7 @@ fn Pen.bytes(mut p: Pen, data: [u8], is_last: bool, mut out: Vec<u8>) {
 /// How many times each byte comes up.
 @inline(never)
 @overflow(wrap)
-priv fn counts_of_bytes(data: [u8]) -> [u32; 320] {
+fn counts_of_bytes(data: [u8]) -> [u32; 320] {
     // Four that take turns, for one that is as the one before not to wait for it.
     let all = [[0u32; 256]; 4]
     let i: u64 = 0
@@ -64,7 +64,7 @@ priv fn counts_of_bytes(data: [u8]) -> [u32; 320] {
 }
 
 /// Writes a block with those bytes, which come up `counts` times each, in the way that takes the least.
-priv fn Pen.block_of_bytes(mut p: Pen, data: [u8], counts: [u32; 320], is_last: bool, mut out: Vec<u8>) {
+fn Pen.block_of_bytes(mut p: Pen, data: [u8], counts: [u32; 320], is_last: bool, mut out: Vec<u8>) {
     let words = p.start(counts, LONGEST_OF_FOUR, data, data.len(), is_last, mut out)
     let dst = out.view_of_mut()
     match words {
@@ -79,7 +79,7 @@ priv fn Pen.block_of_bytes(mut p: Pen, data: [u8], counts: [u32; 320], is_last: 
 /// Writes `data`, and the end of the block.
 @inline(never)
 @overflow(wrap)
-priv fn write_bytes(data: [u8], lengths: [u8; 320], words: [u16; 320], mut w: Writer, mut dst: [u8]) {
+fn write_bytes(data: [u8], lengths: [u8; 320], words: [u16; 320], mut w: Writer, mut dst: [u8]) {
     // The word of each byte, in the highest bits, and how many it has. To put one after others is to move those down by as many.
     let table = [0u64; 256]
     for i in 0..256u64 { table[i] = words[i].to_u64() << (64 - lengths[i].to_u64()) | lengths[i].to_u64() }

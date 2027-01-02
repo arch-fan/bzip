@@ -10,7 +10,7 @@ priv const STRIDE: u64 = 256
 priv const TIMES: u32 = 0x1e35_a7bd
 
 /// The windows of four bytes that start at each one of eight places.
-priv const WINDOWS: [u8; 32] = [
+const WINDOWS: [u8; 32] = [
     0, 1, 2, 3, 1, 2, 3, 4, 2, 3, 4, 5, 3, 4, 5, 6, 4, 5, 6, 7, 5, 6, 7, 8, 6, 7, 8, 9, 7, 8, 9, 10,
 ]
 
@@ -218,7 +218,7 @@ priv fn near_of(old: simd<u32, 8>, entries: simd<u32, 8>) -> simd<u32, 8> {
 }
 
 /// The most bits that the slots of the tables for small inputs have.
-priv const FEW_BITS: u64 = 13
+const FEW_BITS: u64 = 13
 /// The same of the large one of [[find_three]]. With one more it finds a few copies more, but the tables do not fit then in the memory of the
 /// small cores all at once.
 const THREES_BITS: u64 = 16
@@ -428,28 +428,38 @@ fn find_five(around: [u8], at: u64, size: u64, mut table: [u32], mut nears: [u16
     }
 }
 
-/// Leaves the entries of eight places in the table, and returns what was there. They are taken two by two from the memory, since what this
-/// waits for is mostly that.
+/// Leaves the entries of eight places in the table, and returns what was there.
 @inline(always)
 @overflow(wrap)
-priv fn swap_all(mut table: [u32], slots: [u8; 1024], entries: [u8; 1024], i: u64) -> simd<u32, 8> {
-    let (a, b) = swap_two(mut table, std.bytes.load_u64_le(slots, i * 4), std.bytes.load_u64_le(entries, i * 4))
-    let (c, d) = swap_two(mut table, std.bytes.load_u64_le(slots, i * 4 + 8), std.bytes.load_u64_le(entries, i * 4 + 8))
-    let (e, f) = swap_two(mut table, std.bytes.load_u64_le(slots, i * 4 + 16), std.bytes.load_u64_le(entries, i * 4 + 16))
-    let (g, h) = swap_two(mut table, std.bytes.load_u64_le(slots, i * 4 + 24), std.bytes.load_u64_le(entries, i * 4 + 24))
-    std.simd.u32x8.from_array([a, b, c, d, e, f, g, h])
+fn swap_all(mut table: [u32], slots: [u8; 1024], entries: [u8; 1024], i: u64) -> simd<u32, 8> {
+    // By halves: it takes less to put four in a vector, twice, than eight in one.
+    let first = swap_four(mut table, slots, entries, i & 255)
+    let second = swap_four(mut table, slots, entries, (i & 255) + 4)
+    let both = [0u8; 32]
+    std.simd.u32x4.store(first, mut both, 0)
+    std.simd.u32x4.store(second, mut both, 16)
+    std.simd.u32x8.load(both, 0)
 }
 
 @inline(always)
 @overflow(wrap)
-priv fn swap_two(mut table: [u32], slots: u64, entries: u64) -> (u32, u32) {
-    let first = slots & (table.len() - 1)
-    let second = slots >> 32 & (table.len() - 1)
-    let old = table[first]
-    table[first] = entries.to_u32()
-    let other = table[second]
-    table[second] = (entries >> 32).to_u32()
-    (old, other)
+priv fn swap_four(mut table: [u32], slots: [u8; 1024], entries: [u8; 1024], i: u64) -> simd<u32, 4> {
+    let last = table.len() - 1
+    // The slots are taken two by two from the memory, since what this waits for is mostly that.
+    let (one, two) = (std.bytes.load_u64_le(slots, i * 4), std.bytes.load_u64_le(slots, i * 4 + 8))
+    let own = std.simd.u32x4.load(entries, i * 4)
+    let a = swap_in(mut table, one & last, own.lane(0))
+    let b = swap_in(mut table, one >> 32 & last, own.lane(1))
+    let c = swap_in(mut table, two & last, own.lane(2))
+    let d = swap_in(mut table, two >> 32 & last, own.lane(3))
+    std.simd.u32x4.from_array([a, b, c, d])
+}
+
+@inline(always)
+priv fn swap_in(mut table: [u32], slot: u64, entry: u32) -> u32 {
+    let old = table[slot]
+    table[slot] = entry
+    old
 }
 
 /// The same, but it leaves only the entries of the even places. Writing is what takes long, and copies of so many bytes that start at
@@ -478,14 +488,21 @@ priv fn swap_one(mut table: [u32], slots: u64, entry: u32) -> (u32, u32) {
 @inline(always)
 @overflow(wrap)
 fn back_of(bytes: u64, place: u32, mut table: [u32]) -> u32 {
-    let first = bytes.to_u16().to_i16().to_i32() * M1.to_i32()
-    let second = (bytes >> 16).to_u16().to_i16().to_i32() * M2.to_i32()
-    let mixed = (first + second).to_u32() + (bytes >> 32 & 255).to_u32() * M3.to_u32()
+    let mixed = mix_one(bytes)
     let entry = (mixed << 16) + place
     let slot = (mixed >> SHIFT).to_u64() & (table.len() - 1)
     let old = table[slot]
     table[slot] = entry
     entry - old - 1
+}
+
+/// The hash of the five lowest bytes.
+@inline(always)
+@overflow(wrap)
+fn mix_one(bytes: u64) -> u32 {
+    let first = bytes.to_u16().to_i16().to_i32() * M1.to_i32()
+    let second = (bytes >> 16).to_u16().to_i16().to_i32() * M2.to_i32()
+    (first + second).to_u32() + (bytes >> 32 & 255).to_u32() * M3.to_u32()
 }
 
 /// The slot of the five bytes from each one of the next [[STRIDE]] places on, and what to leave there. The products are of 16 bits, which
@@ -508,18 +525,18 @@ priv fn hash_five(around: [u8], from: u64, start: simd<u32, 8>, mut slots: [u8; 
         i += 8
     }
 }
-priv const M1: i16 = 0x6dd5
-priv const M2: i16 = 0x4f3b
-priv const M3: i16 = 0x35a7
-priv const SHIFT: u32 = 10
+const M1: i16 = 0x6dd5
+const M2: i16 = 0x4f3b
+const M3: i16 = 0x35a7
+const SHIFT: u32 = 10
 /// The byte after each window of four, alone in 32 bits. Those of 128 or more are 0.
-priv const FIFTHS: [u8; 32] = [
+const FIFTHS: [u8; 32] = [
     4, 255, 255, 255, 5, 255, 255, 255, 6, 255, 255, 255, 7, 255, 255, 255, 8, 255, 255, 255, 9, 255, 255, 255, 10, 255, 255, 255, 11, 255, 255, 255,
 ]
 
 /// The products of the halves of each 32 bits, together.
 @inline(always)
-priv fn products(bytes: simd<u8, 32>, times: simd<i16, 16>) -> simd<u32, 8> {
+fn products(bytes: simd<u8, 32>, times: simd<i16, 16>) -> simd<u32, 8> {
     std.simd.u32x8.from_u8_bits(std.simd.i32x8.to_u8_bits(std.simd.i16x16.madd(std.simd.i16x16.from_u8_bits(bytes), times)))
 }
 
@@ -545,28 +562,23 @@ priv fn hash(
     }
 }
 
-/// The same 16 bytes in both halves.
+/// The same 16 bytes in both halves. It is written as if they went through the memory, but they don't. It does not use [[both_of]], for the reason
+/// that [[Desk.go_first]] says.
 @inline(always)
 fn twice(half: simd<u8, 16>) -> simd<u8, 32> {
-    let one = std.simd.u8x16.to_array(half)
     let both = [0u8; 32]
-    for i in 0..16u64 {
-        both[i] = one[i]
-        both[i + 16] = one[i]
-    }
-    std.simd.u8x32.from_array(both)
+    std.simd.u8x16.store(half, mut both, 0)
+    std.simd.u8x16.store(half, mut both, 16)
+    std.simd.u8x32.load(both, 0)
 }
 
+/// One after the other.
 @inline(always)
-priv fn both_of(first: simd<u8, 16>, second: simd<u8, 16>) -> simd<u8, 32> {
-    let one = std.simd.u8x16.to_array(first)
-    let other = std.simd.u8x16.to_array(second)
+fn both_of(first: simd<u8, 16>, second: simd<u8, 16>) -> simd<u8, 32> {
     let both = [0u8; 32]
-    for i in 0..16u64 {
-        both[i] = one[i]
-        both[i + 16] = other[i]
-    }
-    std.simd.u8x32.from_array(both)
+    std.simd.u8x16.store(first, mut both, 0)
+    std.simd.u8x16.store(second, mut both, 16)
+    std.simd.u8x32.load(both, 0)
 }
 
 /// How many bytes from `from` on are as those `far` before, up to the longest copy, if `known` are.

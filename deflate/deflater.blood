@@ -33,13 +33,14 @@ struct Deflater {
     /// None of each until a level needs it.
     plan: Vec<Plan>
     dense: Vec<Dense>
+    short_search: Vec<Short>
     /// Whether nothing comes after this input. Then the memory of the search is given back once all the tokens are made, and what is left to do
     /// uses it.
     is_for_one: bool
 }
 
 fn Deflater.new() -> Deflater {
-    Deflater { window: Window.new(), engine: .Raw, fast: Fast.new(), blocks: Blocks.new(), plan: [], dense: [], is_for_one: false }
+    Deflater { window: Window.new(), engine: .Raw, fast: Fast.new(), blocks: Blocks.new(), plan: [], dense: [], short_search: [], is_for_one: false }
 }
 
 /// The same in its place. Apart, as in [[Plan.make_rows]].
@@ -146,6 +147,13 @@ priv fn Deflater.blocks_of(
             if is_apart { move_out(mut out, mut room, mut size) }
             return
         }
+    }
+    if is_last && is_short(options, data.len()) {
+        if d.short_search.is_empty() { d.short_search = [Short.new()] }
+        d.short_search[0].compress(data, options.level, mut out)
+        sum.add(data, data.len())
+        if is_apart { move_out(mut out, mut room, mut size) }
+        return
     }
     d.restart(options, data.len(), data)
     match d.engine {

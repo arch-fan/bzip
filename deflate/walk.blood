@@ -223,7 +223,7 @@ impl Going for Sparse {
 }
 
 /// Which two of 16 bytes go in each one of eight tokens: at its start and at its end. In the middle, zeros.
-priv const PAIRS: [u8; 32] = [
+const PAIRS: [u8; 32] = [
     0, 255, 255, 1, 2, 255, 255, 3, 4, 255, 255, 5, 6, 255, 255, 7, 8, 255, 255, 9, 10, 255, 255, 11, 12, 255, 255, 13, 14, 255, 255, 15,
 ]
 
@@ -248,7 +248,7 @@ fn spell_bytes(around: [u8], at: u64, n: u64, mut tokens: [u32], made: u64) -> u
 
 /// Whether both are copies from the same distance.
 @inline(always)
-priv fn is_same_way(token: u32, other: u32) -> bool { token & PAIR == 0 && token & 511 >= 256 && (token ^ other) >> 9 == 0 }
+fn is_same_way(token: u32, other: u32) -> bool { token & PAIR == 0 && token & 511 >= 256 && (token ^ other) >> 9 == 0 }
 
 /// Puts together the tokens of the pieces, from the place `done` on, up to `left` or a bit more. Returns the place that they get to,
 /// and where in `tokens` they end.

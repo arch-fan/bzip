@@ -16,19 +16,19 @@ priv const FOR_THE_REST: u16 = 16
 priv const UP_TO: [u16; 16] = [1, 3, 7, 15, 31, 63, 127, 255, 1, 3, 7, 15, 31, 63, 127, 255]
 priv const UP_TO_FEW: [u16; 16] = [1, 3, 7, 15, 1, 3, 7, 15, 1, 3, 7, 15, 1, 3, 7, 15]
 /// The highest bit of the lowest four and of the highest four.
-priv const HIGHEST: [u8; 16] = [0, 0, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3]
-priv const HIGHEST_ABOVE: [u8; 16] = [0, 4, 5, 5, 6, 6, 6, 6, 7, 7, 7, 7, 7, 7, 7, 7]
+const HIGHEST: [u8; 16] = [0, 0, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3]
+const HIGHEST_ABOVE: [u8; 16] = [0, 4, 5, 5, 6, 6, 6, 6, 7, 7, 7, 7, 7, 7, 7, 7]
 /// Which of eight it is.
 priv const WHICH: [u16; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7]
-priv const WHICH_FEW: [u16; 16] = [0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3]
+const WHICH_FEW: [u16; 16] = [0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3]
 /// The other half of each 16 bytes, the other quarter and the other eighth.
 priv const BY_FOURS: [u8; 32] = [
     8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7,
 ]
-priv const BY_TWOS: [u8; 32] = [
+const BY_TWOS: [u8; 32] = [
     4, 5, 6, 7, 0, 1, 2, 3, 12, 13, 14, 15, 8, 9, 10, 11, 4, 5, 6, 7, 0, 1, 2, 3, 12, 13, 14, 15, 8, 9, 10, 11,
 ]
-priv const BY_ONES: [u8; 32] = [
+const BY_ONES: [u8; 32] = [
     2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13, 2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13,
 ]
 
@@ -245,10 +245,10 @@ priv fn cost_up_to(
 
 /// 16 of 16 bits as four of 64.
 @inline(always)
-priv fn whole(x: simd<u16, 16>) -> simd<u64, 4> { std.simd.u64x4.from_u8_bits(std.simd.u16x16.to_u8_bits(x)) }
+fn whole(x: simd<u16, 16>) -> simd<u64, 4> { std.simd.u64x4.from_u8_bits(std.simd.u16x16.to_u8_bits(x)) }
 
 @inline(always)
-priv fn swapped(x: simd<u16, 16>, how: [u8; 32]) -> simd<u16, 16> {
+fn swapped(x: simd<u16, 16>, how: [u8; 32]) -> simd<u16, 16> {
     std.simd.u16x16.from_u8_bits(std.simd.u8x32.swizzle(std.simd.u16x16.to_u8_bits(x), std.simd.u8x32.from_array(how)))
 }
 

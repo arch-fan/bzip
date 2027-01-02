@@ -58,6 +58,10 @@ for page in pages {
 }
 ```
 
+If there is only one, or one now and then, levels 2 to 4 are for that too. An input of up to 40 KB that is given whole has a search of its own there,
+with little memory, so a program that compresses one and ends doesn't wait long for the system to give it. What comes out is not what an `Encoder`
+makes of the same input, but nearly always within 1 % of its size. A few inputs come out larger, up to 5 % at level 4.
+
 `compress_to_slice` and `decompress_to_slice` write to memory that is there already. In as many bytes as `compress_bound`
 says, everything fits; with fewer, it returns `None` if it doesn't.
 

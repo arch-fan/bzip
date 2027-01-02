@@ -52,6 +52,20 @@ test "several threads compress in pieces to what they do at once" {
     }
 }
 
+/// At levels 2 to 4 the last piece has a search of its own if it is that short, and so does an input with no other.
+test "a short last piece is the same in pieces as at once" {
+    provide { std.tasks.PoolTasks } {
+        let bytes = words(5, bzip.parallel.PIECE + 20_000)
+        for size in [20_000u64, bzip.parallel.PIECE + 20_000] {
+            let some = bytes.view_of()[..size]
+            for level in 2u8..5 {
+                let options = EncodeOptions { level: Level(level) }
+                assert pack_in_pieces(some, options, [], size, size) == compress_parallel(some, options)
+            }
+        }
+    }
+}
+
 test "several threads compress one byte at a time" {
     provide { std.tasks.PoolTasks } {
         let bytes = of_three_kinds().view_of()[500_000..500_000 + bzip.parallel.PIECE + 9].to_vec()

@@ -1,0 +1,236 @@
+/// The search of a short input that is given whole, at levels 2 to 4, and the only block that it has.
+///
+/// The system gives the memory that nobody has written to a page at a time, and for a few kilobytes that takes as long as to compress them. So
+/// this search does as [[Fast]] with little of it: it reads the input where it is, goes by parts that are half as long ([[Sieve]] and [[Desk]]),
+/// and leaves only the tokens.
+namespace bzip.deflate
+
+/// The longest input that it is for. They are all in one block, and their places fit in 16 bits.
+const MOST_SHORT: u64 = 40_000
+/// What there has to be after a place for a walk to go there: they read on without asking.
+priv const REST: u64 = 40
+/// The shortest input that has walks. In a shorter one, it is a place after another.
+priv const LEAST_WALKED: u64 = 64
+
+/// Whether an input of `size` bytes is for this search.
+fn is_short(options: bzip.EncodeOptions, size: u64) -> bool {
+    options.level > 1 && engine_of(options) == .Fast && size <= MOST_SHORT
+}
+
+/// What it needs, and what it leaves. From one input to the next one only the memory is of use.
+struct Short {
+    sieve: Sieve
+    /// None until an input has something to look for.
+    desk: Vec<Desk>
+    text: Text
+}
+
+/// The tokens, and how many there are: none until there is a copy, and then those of all that is before it too. Apart from the rest, because what
+/// makes them gets all of it: from the same structure, the desk would be copied.
+priv struct Text {
+    tokens: Vec<u32>
+    made: u64
+}
+
+fn Short.new() -> Short { Short { sieve: Sieve.new(), desk: [], text: Text { tokens: [], made: 0 } } }
+
+/// Apart, as in [[Plan.make_rows]].
+@inline(never)
+priv fn Short.make_desk(mut s: Short) { s.desk = Vec.filled(1, Desk.new()) }
+
+/// Compresses all of `data`, which is the whole input, to the end of `out`. Level 2 takes the first copy that there is, level 3, the longest one
+/// of two, and level 4, the best one of four.
+@inline(never)
+fn Short.compress(mut s: Short, data: [u8], level: u8, mut out: Vec<u8>) {
+    s.text.made = 0
+    if data.len() >= 8 { s.find(data, level) }
+    let pen = Pen.new(false)
+    s.text.write(data, mut pen, mut out)
+    pen.end(mut out)
+}
+
+/// Makes them.
+@inline(never)
+@overflow(wrap)
+priv fn Short.find(mut s: Short, data: [u8], level: u8) {
+    s.sieve.restart(data.len())
+    if s.desk.is_empty() { s.make_desk() }
+    let (at, done): (u64, u64) = (0, 0)
+    while at < data.len() {
+        let size = std.num.min(data.len() - at, LITTLE_PART)
+        done = s.text.part(data, at, size, done, level, mut s.sieve, mut s.desk[0]) - size
+        at += size
+    }
+}
+
+/// Makes those of the `size` bytes of the part at `at`, from the place `start` on: the last copy has what is before. Returns the place that they
+/// get to, which can be after the end.
+@inline(never)
+@overflow(wrap)
+priv fn Text.part(
+    mut s: Text, data: [u8], at: u64, size: u64, start: u64, level: u8, mut sieve: Sieve, mut desk: Desk,
+) -> u64 {
+    let has_any = if level == 2 { sieve.sift<No>(data, at, size, mut desk) } else { sieve.sift<Yes>(data, at, size, mut desk) }
+    if s.made > 0 && sieve.steady * STRETCH >= size { return s.repeat(data, at, start, size, sieve.far) }
+    let first = if has_any { first_copy(data, at, size, desk) } else { size }
+    if s.made > 0 { s.spell(data, at + start, at + first) } else if first < size { s.spell(data, 0, at + first) }
+    let done = std.num.max(start, first)
+    // The walks go up to here.
+    let end = if data.len() < LEAST_WALKED { 0 } else { std.num.min(size, (data.len() - REST).saturating_sub(at)) }
+    if done < end {
+        let count = desk.walk(data, at, done, end, level)
+        // Of each piece, what the last copy has in part can be two tokens more, and some are written in vain.
+        grow(mut s.tokens, s.made + count + 32, ZEROS)
+        let (past, made) = desk.join(data, at, done, mut s.tokens.view_of_mut(), s.made)
+        done = past
+        s.made = made
+    }
+    while done < size { done += s.step(data, at, done, desk) }
+    done
+}
+
+/// The first place that has a copy, or `size` if there is none: the hash of some bytes can be that of others.
+@overflow(wrap)
+priv fn first_copy(data: [u8], base: u64, size: u64, desk: Desk) -> u64 {
+    let i: u64 = 0
+    while i < size {
+        let marks = std.bytes.load_u64_le(desk.marks, i >> 3)
+        while marks != 0 {
+            let place = i + marks.trailing_zeros()
+            if place >= size { return size }
+            if copy_at(data, base, place, desk).1 >= 4 { return place }
+            marks &= marks - 1
+        }
+        i += 64
+    }
+    size
+}
+
+/// How far the copy of that place is, minus 1, and how many bytes it has, which can be less than those of any copy.
+@overflow(wrap)
+priv fn copy_at(data: [u8], base: u64, place: u64, desk: Desk) -> (u64, u64) {
+    let back = desk.back_at(place)
+    let from = base + place
+    (back, if from > back && from < data.len() { length_from(data, from, back + 1, 0) } else { 0 })
+}
+
+/// The tokens of the bytes from `from` to `to`, all of them literals.
+@inline(never)
+@overflow(wrap)
+priv fn Text.spell(mut s: Text, data: [u8], from: u64, to: u64) {
+    if from >= to { return }
+    grow(mut s.tokens, s.made + (to - from) / 2 + 16, ZEROS)
+    let tokens = s.tokens.view_of_mut()
+    let pairs = std.simd.u8x32.from_array(PAIRS)
+    let at = from
+    while at + 16 <= to {
+        let two = std.simd.u8x32.swizzle(twice(std.simd.u8x16.load(data, at)), pairs)
+        std.simd.u32x8.store_slice(std.simd.u32x8.from_u8_bits(two) | std.simd.u32x8.splat(PAIR), mut tokens, s.made)
+        s.made += 8
+        at += 16
+    }
+    for i in at..to {
+        tokens[s.made] = data[i].to_u32()
+        s.made += 1
+    }
+}
+
+/// The tokens of a part that is all of it `far` after the same bytes, from the place `done` on. Returns the place that they get to.
+@overflow(wrap)
+priv fn Text.repeat(mut s: Text, data: [u8], base: u64, done: u64, size: u64, far: u64) -> u64 {
+    grow(mut s.tokens, s.made + size / (LONGEST - SHORTEST) + 1, ZEROS)
+    let at = done
+    while at + SHORTEST <= size {
+        let left = size - at
+        // What is left after it has to be enough for another one.
+        let length = if left > LONGEST && left < LONGEST + SHORTEST { LONGEST - SHORTEST } else { std.num.min(left, LONGEST) }
+        s.tokens[s.made] = copy_token(length.to_u32(), (far - 1).to_u32())
+        s.made += 1
+        at += length
+    }
+    s.spell(data, base + at, base + size)
+    std.num.max(at, size)
+}
+
+/// The token of that place, near the end of the input: a copy, or a literal if there is none, or if that of the next place is longer. Returns how
+/// many bytes it is.
+@inline(never)
+@overflow(wrap)
+priv fn Text.step(mut s: Text, data: [u8], base: u64, place: u64, desk: Desk) -> u64 {
+    grow(mut s.tokens, s.made + 1, ZEROS)
+    let (back, length) = copy_at(data, base, place, desk)
+    let is_copy = length >= 4 && copy_at(data, base, place + 1, desk).1 <= length + 1
+    s.tokens[s.made] = if is_copy { copy_token(length.to_u32(), back.to_u32()) } else { data[base + place].to_u32() }
+    s.made += 1
+    if is_copy { length } else { 1 }
+}
+
+/// Writes the block, in the way that takes the least.
+@overflow(wrap)
+priv fn Text.write(s: Text, data: [u8], mut pen: Pen, mut out: Vec<u8>) {
+    let tokens = s.tokens[0..s.made]
+    // If nothing comes again, there is only how many times each byte does.
+    let counts = if s.made == 0 { counts_of_bytes(data) } else { symbols_of(tokens) }
+    counts[END] = 1
+    let extra: u64 = 0
+    for i in 0..SYMBOLS { extra += (counts[i] * EXTRA[i].to_u32()).to_u64() }
+    // With codes of its own, it is known with little error before they are made. For a few bytes, to make them takes longer than all the rest.
+    let own = cost_of(counts, 0.0) / 16 + extra
+    let known = known_bits(counts)
+    let as_is = raw_size(data.len()) * 8
+    if std.num.min(own, known) >= as_is {
+        pen.raw(data, true, mut out)
+    } else if known <= own {
+        write_known(tokens, data, known, mut pen.writer, mut out)
+    } else if s.made == 0 {
+        pen.block_of_bytes(data, counts, true, mut out)
+    } else {
+        write_own(tokens, counts, data, mut pen, mut out)
+    }
+}
+
+@inline(never)
+priv fn symbols_of(tokens: [u32]) -> [u32; 320] {
+    let halves = Halves.new()
+    halves.count(tokens)
+    halves.symbols()
+}
+
+/// Writes it with the codes that a decoder knows without being told, in `bits`.
+@inline(never)
+@overflow(wrap)
+priv fn write_known(tokens: [u32], data: [u8], bits: u64, mut w: Writer, mut out: Vec<u8>) {
+    w.at = out.len()
+    out.resize_u8(w.at + bits / 8 + 2 + SLACK, 0)
+    let dst = out.view_of_mut()
+    w.put(mut dst, 3, 3)
+    if tokens.is_empty() { write_bytes(data, KNOWN_LENGTHS, KNOWN_WORDS, mut w, mut dst) } else { KNOWN.write(tokens, mut w, mut dst) }
+    let at = w.at
+    out.truncate(at)
+}
+
+/// Writes it with codes of its own, if they take the least once they are made.
+@inline(never)
+@overflow(wrap)
+priv fn write_own(tokens: [u32], counts: [u32; 320], data: [u8], mut pen: Pen, mut out: Vec<u8>) {
+    // They are here, and not where a pen keeps them, because this is the only time that they are used: there they would be made here and copied.
+    let codes = Codes.new()
+    let bits = codes.fit(counts, LONGEST_WORD)
+    let known = known_bits(counts)
+    if known < bits { return write_known(tokens, data, known, mut pen.writer, mut out) }
+    if raw_size(data.len()) * 8 <= bits { return pen.raw(data, true, mut out) }
+    pen.writer.at = out.len()
+    out.resize_u8(pen.writer.at + bits / 8 + 2 + SLACK, 0)
+    let dst = out.view_of_mut()
+    codes.write_start(true, mut pen.writer, mut dst)
+    write_tokens(tokens, codes, mut pen.writer, mut dst)
+    let at = pen.writer.at
+    out.truncate(at)
+}
+
+@inline(never)
+priv fn write_tokens(tokens: [u32], codes: Codes, mut w: Writer, mut dst: [u8]) {
+    let spelling = Spelling.new()
+    spelling.fill(codes)
+    spelling.write(tokens, mut w, mut dst)
+}

@@ -183,7 +183,7 @@ priv fn nearby_of(ahead: [u8], ends: [u16], lane: u64) -> (simd<u16, 16>, simd<u
 
 /// Four of 64 bits as 16 of 16.
 @inline(always)
-priv fn quarters(x: simd<u64, 4>) -> simd<u16, 16> { std.simd.u16x16.from_u8_bits(std.simd.u64x4.to_u8_bits(x)) }
+fn quarters(x: simd<u64, 4>) -> simd<u16, 16> { std.simd.u16x16.from_u8_bits(std.simd.u64x4.to_u8_bits(x)) }
 
 @inline(never)
 @overflow(wrap)
